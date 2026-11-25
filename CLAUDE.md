@@ -533,6 +533,28 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
   on unauthenticated HTTP; capability only advertised to 2025-11-25 sessions (older
   sessions: task metadata ignored, sync execution per spec); `task_cancelled(ctx)` for
   cooperative cancellation
+- **Skills extension (SEP-2640, `io.modelcontextprotocol/skills`, Beta)**:
+  `MCPSkill(path=... | body=..., description=...)` registered via
+  `mcp_server(skills=...)`/`register!`. A skill is an immutable snapshot
+  (`src/features/skills.jl`): files read once, digest/size computed from the served
+  bytes, and the `SKILL.md` header WRITTEN by the package (`key: <JSON value>` lines,
+  extra-escaped) from the same frontmatter `skills/list` reports — hosts deep-compare
+  the two, and an on-disk header is replaced, never parsed (no YAML dependency, by
+  decision). `skills/list`/`skills/get`/`resources/directory/read`
+  (`src/protocol/skills.jl`) in both eras, skill files via `resources/read`, SKILL.md
+  listed in `resources/list`; advertised (`directoryRead: true`) in `server/discover`
+  and legacy `initialize` only while a skill is registered (methods are -32601
+  otherwise). The extension's limits (512 files, 16 MiB) are errors; host-specific
+  ones (Claude Code: SKILL.md 1 MB, URI 2048 bytes, 100 skills, 512 KiB listing,
+  header collection count and depth) are warnings. Nested skills are refused; a
+  skill file's URI cannot be taken by a resource (either order); the server serves
+  its own copy of a registered skill; registration is serialized by a lock and
+  published as one `SkillCatalog` (read with `skill_catalog(server)`); everything
+  under a skill's root URI is reserved for its snapshot. Tests read the
+  generated header with YAML.jl (a test-only dependency).
+  Conformance `sep-2640-skills-*` pass 32/32, 6/6, 7/7. Claude Code reads skills only
+  on a 2026-07-28 connection, and a stdio server slow to answer the first probe is
+  connected as legacy for that session (see `dev/claude_code/README.md`)
 - **Tasks extension (SEP-2663, modern era), complete**: `task_detach(ctx)`
   server-directed handoff, `tasks/get`/`tasks/update`/`tasks/cancel` with -32021
   capability gating, era-isolated from the legacy store, `task_await_input(ctx, ...)`

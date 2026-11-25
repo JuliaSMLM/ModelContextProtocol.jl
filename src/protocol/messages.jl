@@ -46,6 +46,7 @@ Base.@kwdef struct RequestMeta
     has_input_responses::Bool = false
     has_request_state::Bool = false
     params_digest::Union{Nothing,String} = nothing  # canonical digest of the params sans _meta/retry fields
+    params_invalid::Bool = false  # params were sent but could not be read as the method's params (set for the methods parsed tolerantly)
 end
 
 """
@@ -121,6 +122,46 @@ Base.@kwdef struct InitializeResult <: ResponseResult
     capabilities::Dict{String,Any}
     protocolVersion::String
     instructions::String = ""
+end
+
+#= Skills Extension Messages (io.modelcontextprotocol/skills) =#
+
+"""
+    ListSkillsParams(; cursor::Union{String,Nothing}=nothing) <: RequestParams
+
+Parameters of `skills/list`.
+
+# Fields
+- `cursor::Union{String,Nothing}`: Optional pagination cursor
+"""
+Base.@kwdef struct ListSkillsParams <: RequestParams
+    cursor::Union{String,Nothing} = nothing
+end
+
+"""
+    GetSkillParams(; uri::String) <: RequestParams
+
+Parameters of `skills/get`.
+
+# Fields
+- `uri::String`: URI of the skill's `SKILL.md`
+"""
+Base.@kwdef struct GetSkillParams <: RequestParams
+    uri::String
+end
+
+"""
+    ReadResourceDirectoryParams(; uri::String, cursor::Union{String,Nothing}=nothing) <: RequestParams
+
+Parameters of `resources/directory/read`.
+
+# Fields
+- `uri::String`: URI of the directory resource to read
+- `cursor::Union{String,Nothing}`: Optional pagination cursor
+"""
+Base.@kwdef struct ReadResourceDirectoryParams <: RequestParams
+    uri::String
+    cursor::Union{String,Nothing} = nothing
 end
 
 #= Resource-Related Messages =#

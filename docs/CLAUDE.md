@@ -14,6 +14,7 @@ docs/
 │   ├── tools.md             # User guide: tools
 │   ├── resources.md         # User guide: resources
 │   ├── prompts.md           # User guide: prompts
+│   ├── skills.md            # User guide: skills (Skills extension)
 │   ├── transports.md        # User guide: transports
 │   ├── modern.md            # User guide: the 2026-07-28 modern era
 │   ├── auto-registration.md # User guide: auto-registration

@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Skills extension** (`io.modelcontextprotocol/skills`, SEP-2640, Beta): serve
+  [Agent Skills](https://agentskills.io/) with `MCPSkill` and `mcp_server(skills = ...)`
+  or `register!`. A skill is built from a folder (`path`) or in memory (`body`,
+  `files`) as a snapshot: every file's size and SHA-256 digest come from the bytes
+  served, and the `SKILL.md` frontmatter header is written by the package from the
+  same values `skills/list` reports, so a host's verification cannot find them
+  different. Serves `skills/list`, `skills/get` and `resources/directory/read`
+  (`directoryRead: true`), and skill files through `resources/read`, in both eras;
+  the extension is advertised in `server/discover` and in legacy `initialize` once a
+  skill is registered. Everything
+  under a skill's URI belongs to its snapshot: nested skills, and resources or
+  templates registered there, are refused. The conformance suite's three Skills
+  scenarios run in CI.
 - **URL-mode elicitation**: `elicit_url_request(message, url)` builds an
   `elicitation/create` input request with `mode: "url"`, for interactions that must
   not pass through the client (credentials, payments, third-party authorization).

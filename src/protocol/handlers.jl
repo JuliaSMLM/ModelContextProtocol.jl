@@ -341,6 +341,11 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
         @debug "Version negotiation" client_requested=client_version negotiated=negotiated_version
     end
 
+    # Skills first, capabilities second: registration publishes the resources
+    # capability before the catalog, so a server seen with skills here is seen
+    # with resources below
+    skills_on = skills_enabled(ctx.server)
+
     # Get full capabilities including available tools and resources
     current_capabilities = capabilities_to_protocol(
         ctx.server.config.capabilities,
@@ -351,6 +356,16 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
     # clients that negotiated an earlier version (their task metadata is then
     # ignored and tools/call always runs synchronously, per spec)
     supports(negotiated_version, :tasks) || delete!(current_capabilities, "tasks")
+
+    # Extensions are negotiated in `initialize` on legacy sessions too (the
+    # extension lifecycle's documented practice): advertise Skills once a skill
+    # is registered, for hosts that use skills over the legacy handshake. Every
+    # legacy revision gets it: an extension does not depend on the revision, and
+    # the skill files are ordinary resources on all of them
+    if skills_on
+        extensions = get!(() -> LittleDict{String,Any}(), current_capabilities, "extensions")
+        extensions[SKILLS_EXTENSION_ID] = skills_extension_settings()
+    end
 
     # Create initialization result with the negotiated version
     server_info = Dict{String,Any}(
@@ -870,6 +885,15 @@ function handle_list_resources(ctx::RequestContext, params::ListResourcesParams)
             d
         end
 
+        # Each skill's SKILL.md is listed as an ordinary resource, named and
+        # described from its frontmatter; supporting files are readable but
+        # left out of the listing (skills/list carries the full manifest)
+        listed_skills = skill_catalog(ctx.server).skills
+        if !isempty(listed_skills)
+            resources = vcat(Any[r for r in resources],
+                             Any[skill_file_resource(s, s.files[1]) for s in listed_skills])
+        end
+
         # Create the result dictionary explicitly
         result_dict = LittleDict{String,Any}(
             "resources" => resources
@@ -921,6 +945,29 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
             )
         )
     end
+
+    # A file of a registered skill: served byte-for-byte as its manifest
+    # describes, under exactly the requested URI. This comes before everything
+    # else, so nothing registered beside the skill can answer for its files
+    catalog = skill_catalog(ctx.server)
+    skill_contents = read_skill_file(catalog, params.uri)
+    skill_contents === nothing || return HandlerResult(
+        response = JSONRPCResponse(
+            id = ctx.request_id,
+            result = ReadResourceResult(contents = skill_contents)
+        )
+    )
+    # Everything under a skill's root is that skill's snapshot: a URI there that
+    # is not one of its files does not exist, whatever resource or template might
+    # otherwise match it (a host would have to treat such a read as a failed
+    # verification, since the skill's manifest does not list it)
+    skill_root_containing(catalog, params.uri) === nothing || return HandlerResult(
+        error=ErrorInfo(
+            code=ErrorCodes.RESOURCE_NOT_FOUND,
+            message="Resource not found: $(params.uri)",
+            data=Dict{String,Any}("uri" => params.uri)
+        )
+    )
 
     # Find the resource with matching URI
     resource = nothing
@@ -2143,6 +2190,26 @@ function handle_request(server::Server, state::ServerState, request::Request;
                 # Handle null params (cursor is optional)
                 params = isnothing(request.params) ? ListTasksParams() : request.params::ListTasksParams
                 handle_list_tasks(ctx, params)
+            elseif request.method in SKILLS_METHODS && skills_enabled(ctx.server) &&
+                   ctx.state.protocol_version !== nothing
+                # Skills extension on a legacy session that has negotiated a
+                # revision through `initialize` (where the extension is
+                # advertised); isa guards, since malformed params are the client's
+                # error (-32602). Absent params mean the first page; params that
+                # were sent but could not be read do not
+                if request.method == "skills/list" && !request.meta.params_invalid
+                    handle_list_skills(ctx, request.params isa ListSkillsParams ?
+                                            request.params : ListSkillsParams())
+                elseif request.method == "skills/get" && request.params isa GetSkillParams
+                    handle_get_skill(ctx, request.params)
+                elseif request.method == "resources/directory/read" &&
+                       request.params isa ReadResourceDirectoryParams
+                    handle_read_resource_directory(ctx, request.params)
+                else
+                    HandlerResult(error=ErrorInfo(
+                        code=ErrorCodes.INVALID_PARAMS,
+                        message="Invalid params for $(request.method)"))
+                end
             else
                 HandlerResult(
                     error=ErrorInfo(

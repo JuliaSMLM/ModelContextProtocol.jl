@@ -2,6 +2,8 @@ using Test
 using ModelContextProtocol
 using JSON3, URIs, DataStructures, Logging, Base64, HTTP, Dates
 using OrderedCollections: LittleDict
+using SHA: sha256  # digest checks in the Skills tests
+import YAML  # test-only: a real YAML parser reads the SKILL.md headers the package writes
 import MbedTLS  # test-only: RS256 fixture signing (sign_rs256_fixture in test/auth/test_auth.jl)
 
 # Only import internals that are actually needed for specific tests
@@ -30,6 +32,16 @@ using ModelContextProtocol: match_uri_template, handle_list_resource_templates,
 const ON_CI   = get(ENV, "CI", "false") == "true"
 const RUN_E2E = get(ENV, "MCP_TEST_E2E", ON_CI ? "false" : "true") == "true"
 
+# A logger that hands every message to a function and does not swallow what that
+# function throws (the Skills registration tests use it to act in mid-registration)
+struct CallbackLogger <: Logging.AbstractLogger
+    f::Function
+end
+Logging.min_enabled_level(::CallbackLogger) = Logging.Warn
+Logging.shouldlog(::CallbackLogger, args...) = true
+Logging.catch_exceptions(::CallbackLogger) = false
+Logging.handle_message(logger::CallbackLogger, level, message, args...; kwargs...) = logger.f(string(message))
+
 @testset "ModelContextProtocol.jl" begin
     include("core/types.jl")
     include("core/server.jl")
@@ -39,6 +51,7 @@ const RUN_E2E = get(ENV, "MCP_TEST_E2E", ON_CI ? "false" : "true") == "true"
     include("features/auto_register.jl")
     include("features/test_tasks.jl")
     include("features/test_subscriptions.jl")
+    include("features/test_skills.jl")
     include("protocol/jsonrpc.jl")
     include("protocol/handlers.jl")
     include("protocol/parameters.jl")

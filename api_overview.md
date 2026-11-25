@@ -13,6 +13,7 @@
   - [Tools](#tools)
   - [Resources](#resources)
   - [Prompts](#prompts)
+  - [Skills](#skills)
   - [Icons](#icons)
 - [Content Types](#content-types)
 - [Control Types](#control-types)
@@ -904,6 +905,56 @@ analysis_prompt = MCPPrompt(
     ]
 )
 ```
+
+### Skills
+
+Serve [Agent Skills](https://agentskills.io/) through the Skills extension
+(`io.modelcontextprotocol/skills`, Beta). A skill is a `SKILL.md` of instructions plus
+supporting files, published at `skill://[<prefix>/]<name>/...`.
+
+```julia
+MCPSkill(;
+    description::String,                       # What it does and when to use it (shown to the model)
+    path = nothing,                            # Skill folder containing SKILL.md, OR
+    body = nothing,                            # the instructions, for a skill built in memory
+    name = nothing,                            # 1-64 lowercase letters/digits/single hyphens;
+                                               #   defaults to the folder name with `path`, required with `body`
+    files = Dict(),                            # With `body`: relative path => String or bytes
+    prefix::String = "",                       # Optional path before the name, e.g. "acme/billing"
+    frontmatter = Dict(),                      # Further frontmatter fields (JSON-compatible values)
+    _meta = nothing                            # Optional _meta for the skill entry
+)
+
+server = mcp_server(name = "billing", skills = MCPSkill(path = "skills/refunds", description = "..."))
+register!(server, another_skill)
+```
+
+- **Snapshot:** files are read once at construction; size and SHA-256 digest come from
+  the bytes served. Rebuild the `MCPSkill` (restart the server) to pick up edits.
+- **Header:** the served `SKILL.md` gets a frontmatter header written by the package
+  from `name`, `description` and `frontmatter`. A header already in the file is
+  replaced, not parsed (hosts compare the header with the listed frontmatter and
+  refuse a mismatch; writing it removes that failure). No YAML dependency.
+- **From a folder:** every regular file is served; dotfiles, dot-directories and
+  symlinks are skipped. File names are percent-encoded in URIs.
+- **Limits:** more than 512 files or 16 MiB per skill is an `ArgumentError` (the
+  extension's limits). Host-specific limits (SKILL.md over 1 MB, URI over 2048 bytes,
+  over 100 skills per server) only warn.
+- **Served:** `skills/list`, `skills/get`, `resources/directory/read`, the files via
+  `resources/read`, and each `SKILL.md` in `resources/list`, in both eras. The extension
+  is advertised (`directoryRead: true`) only while a skill is registered; registering
+  one declares the `resources` capability if missing.
+- `MCPSkill` fields: `name`, `description`, `uri` (the SKILL.md URI), `root`,
+  `frontmatter`, `files` (internal `SkillFile` values: `uri`, `path`, `mime_type`,
+  `content` (an immutable `String` of the bytes), `digest`, `text`), `directories`,
+  `_meta`. They describe the snapshot: the server serves its own copy, and a skill
+  changed after construction is refused at registration.
+- **Not supported:** nested skills (a skill inside another registered skill's folder
+  URI); registering a resource at a skill file's URI, or the reverse.
+- **Checked at construction:** name (1-64 lowercase ASCII letters, digits, single
+  hyphens), description (at most 1024 characters), the Agent Skills fields (`license`,
+  `compatibility`, `allowed-tools` strings; `metadata` string to string), valid UTF-8
+  throughout.
 
 ### Icons
 
