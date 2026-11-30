@@ -317,12 +317,17 @@ function _frozen_json(x)
         out
     elseif x isa Union{AbstractVector,Tuple,AbstractSet}
         Any[_frozen_json(v) for v in x]
-    elseif x isa Union{Content,ResourceContents,Role,Dates.TimeType,Base.UUID}
-        # The package's own wire types (a TextContent inside a sampling message,
-        # a role constant), and dates and UUIDs, which are written as strings:
-        # take their JSON form, as plain data. The set stays closed: these are
-        # values whose JSON form is fixed and that hold no shared mutable state
-        # a later change could reach
+    elseif x isa Content
+        # A package content type (a TextContent inside a sampling message) goes
+        # out in the form the package sends everywhere else: base64 data,
+        # `mimeType`, no null optional fields. What it holds (annotations,
+        # `_meta`) passes through this same closed check
+        _frozen_json(content2dict(x))
+    elseif x isa ResourceContents
+        _frozen_json(serialize_resource_contents(x))
+    elseif x isa Union{Role,Dates.TimeType,Base.UUID}
+        # Role constants, dates and UUIDs are written as strings: take that
+        # string. They hold nothing a later change could reach
         _frozen_json(JSON3.read(JSON3.write(x)))
     else
         throw(ArgumentError(

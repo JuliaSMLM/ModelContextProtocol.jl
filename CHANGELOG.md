@@ -46,6 +46,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   params are a dictionary and a present elicitation mode is `"form"` or `"url"`.
   What a handler returns is checked and sent as one snapshot of plain JSON data,
   so the capability check and the wire form cannot differ.
+- A form request's `requestedSchema` must be an object schema: `"type" => "object"`,
+  and `properties`, when present, a dictionary. The spec requires it and clients
+  reject anything else; `elicit_request` now throws `ArgumentError` for a schema
+  without it, which 0.7.0 sent as written.
+- A package content value inside an input request (a `TextContent` in a sampling
+  message, an `ImageContent`, resource contents) is sent in the same form as in tool
+  results and prompts: base64 data, `mimeType`, the URI as a string, and no null
+  `annotations` or `_meta`. Before, it went out as the struct's raw fields, which
+  clients reject.
 
 ### Changed
 - Conformance CI now runs the official suite at its 2026-11-10 revision and gates on

@@ -412,7 +412,37 @@
                           "_meta" => mmeta(Dict("sampling" => Dict()))))
         sent = r["result"]["inputRequests"]["s"]["params"]["messages"][1]["content"]
         @test sent["type"] == "text" && sent["text"] == "hello"
-        @test JSON3.write(sent) == JSON3.write(TextContent(text = "hello"))
+        # the form the package sends in tool results and prompts: no null
+        # `annotations` or `_meta`, which the spec schema rejects
+        @test JSON3.write(sent) == JSON3.write(ModelContextProtocol.content2dict(TextContent(text = "hello")))
+        @test Set(String.(keys(sent))) == Set(["type", "text"])
+        freeze = ModelContextProtocol._frozen_json
+        # binary content is base64 under `mimeType`, as everywhere else
+        image = ImageContent(data = UInt8[1, 2, 3], mime_type = "image/png")
+        @test freeze(image) == Dict("type" => "image", "data" => "AQID", "mimeType" => "image/png")
+        audio = AudioContent(data = UInt8[1, 2, 3], mime_type = "audio/wav")
+        @test freeze(audio) == Dict("type" => "audio", "data" => "AQID", "mimeType" => "audio/wav")
+        # resource contents carry their URI as a string
+        uri = URI("file:///a.txt")
+        @test freeze(TextResourceContents(uri = uri, text = "x", mime_type = "text/plain")) ==
+              Dict("uri" => "file:///a.txt", "text" => "x", "mimeType" => "text/plain")
+        @test freeze(BlobResourceContents(uri = uri, blob = UInt8[1, 2, 3], mime_type = "image/png")) ==
+              Dict("uri" => "file:///a.txt", "blob" => "AQID", "mimeType" => "image/png")
+        # annotations and `_meta` are kept, and a role inside them is its string
+        noted = freeze(TextContent(text = "t", annotations = Dict{String,Any}("audience" => [assistant]),
+                                   _meta = Dict{String,Any}("k" => 1)))
+        @test noted == Dict("type" => "text", "text" => "t",
+                            "annotations" => Dict("audience" => ["assistant"]), "_meta" => Dict("k" => 1))
+        # every content form matches what a tool result would carry
+        for content in (TextContent(text = "hello"), image, audio,
+                        ResourceLink(uri = "file:///a.txt", name = "a"))
+            @test JSON3.write(freeze(content)) == JSON3.write(ModelContextProtocol.content2dict(content))
+        end
+        # what a content value holds is checked like anything else in a request
+        for bad in (r"x", Ref(1), Inf)
+            @test_throws ArgumentError freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => bad)))
+        end
+        @test freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => big(10)^30)))["_meta"]["k"] == big(10)^30
         # Dates and UUIDs are sent as the strings they always were
         stamp = DateTime(2026, 1, 2, 3, 4, 5); id = Base.UUID("123e4567-e89b-12d3-a456-426614174000")
         frozen = ModelContextProtocol._frozen_input_request(elicit_request("m"; requested_schema = Dict(
