@@ -263,8 +263,10 @@ an owned plain-JSON snapshot at registration, so a key's content can never
 change across polls (the spec's key-stability rule) and the capability check
 binds to exactly what will be surfaced. Params must therefore be plain JSON
 data — nested dicts/vectors/tuples/sets of strings, numbers, booleans, and
-`nothing` (what `elicit_request` and friends naturally produce); anything else
-is rejected with an `ArgumentError`.
+`nothing` (what `elicit_request` and friends naturally produce) — or this
+package's content types, resource contents, role constants, dates and UUIDs,
+which are stored in their wire form; anything else is rejected with an
+`ArgumentError`.
 
 Before detachment there is no `inputRequests` surface: a handler that needs input
 to DECIDE (e.g. whether to proceed at all) returns [`InputRequired`](@ref) for
@@ -317,13 +319,14 @@ function _frozen_json(x)
         out
     elseif x isa Union{AbstractVector,Tuple,AbstractSet}
         Any[_frozen_json(v) for v in x]
-    elseif x isa Content
+    elseif x isa Union{TextContent,ImageContent,AudioContent,EmbeddedResource,ResourceLink}
         # A package content type (a TextContent inside a sampling message) goes
         # out in the form the package sends everywhere else: base64 data,
         # `mimeType`, no null optional fields. What it holds (annotations,
-        # `_meta`) passes through this same closed check
+        # `_meta`) passes through this same closed check. The types are named:
+        # another package's subtype, with a serializer of its own, is not taken
         _frozen_json(content2dict(x))
-    elseif x isa ResourceContents
+    elseif x isa Union{TextResourceContents,BlobResourceContents}
         _frozen_json(serialize_resource_contents(x))
     elseif x isa Union{Role,Dates.TimeType,Base.UUID}
         # Role constants, dates and UUIDs are written as strings: take that

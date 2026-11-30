@@ -1,3 +1,13 @@
+# Another package's content types, each with a serializer of its own: an input
+# request takes only this package's named types
+struct _MrtrForeignContent <: ModelContextProtocol.Content
+    text::String
+end
+ModelContextProtocol.content2dict(c::_MrtrForeignContent) = Dict("type" => "text", "text" => c.text)
+struct _MrtrForeignResource <: ModelContextProtocol.ResourceContents end
+ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
+    Dict("uri" => "file:///a.txt", "text" => "t", "mimeType" => "text/plain")
+
 @testset "MRTR input_required (2026-07-28)" begin
     mmeta(caps) = Dict("io.modelcontextprotocol/protocolVersion" => "2026-07-28",
                        "io.modelcontextprotocol/clientCapabilities" => caps)
@@ -443,6 +453,14 @@
             @test_throws ArgumentError freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => bad)))
         end
         @test freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => big(10)^30)))["_meta"]["k"] == big(10)^30
+        # a subtype from elsewhere is refused, on its own and inside a content's `_meta`
+        @test_throws ArgumentError freeze(_MrtrForeignContent("external"))
+        @test_throws ArgumentError freeze(_MrtrForeignResource())
+        @test_throws ArgumentError freeze(TextContent(text = "t",
+            _meta = Dict{String,Any}("k" => _MrtrForeignResource())))
+        @test_throws ArgumentError sampling_request(Dict("maxTokens" => 8, "messages" => [
+            Dict("role" => "user", "content" => _MrtrForeignContent("external"))])) |>
+            ModelContextProtocol._frozen_input_request
         # Dates and UUIDs are sent as the strings they always were
         stamp = DateTime(2026, 1, 2, 3, 4, 5); id = Base.UUID("123e4567-e89b-12d3-a456-426614174000")
         frozen = ModelContextProtocol._frozen_input_request(elicit_request("m"; requested_schema = Dict(
