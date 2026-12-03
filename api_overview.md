@@ -939,7 +939,9 @@ register!(server, another_skill)
   symlinks are skipped. File names are percent-encoded in URIs.
 - **Limits:** more than 512 files or 16 MiB per skill is an `ArgumentError` (the
   extension's limits). Host-specific limits (SKILL.md over 1 MB, URI over 2048 bytes,
-  over 100 skills per server) only warn.
+  frontmatter over 64 KiB, with more than 256 lists and maps or nested deeper than 64
+  levels, over 100 skills per server, a listing over 512 KiB) only warn. The
+  frontmatter keys `<<` and `__proto__` are refused.
 - **Served:** `skills/list`, `skills/get`, `resources/directory/read`, the files via
   `resources/read`, and each `SKILL.md` in `resources/list`, in both eras. The extension
   is advertised (`directoryRead: true`) only while a skill is registered; registering

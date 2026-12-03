@@ -121,7 +121,8 @@ URI.
 """
 function handle_get_skill(ctx::RequestContext, params::GetSkillParams)::HandlerResult
     skills = skill_catalog(ctx.server).skills  # one snapshot: registration replaces the catalog
-    index = findfirst(s -> s.uri == params.uri, skills)
+    key = skill_uri_key(params.uri)  # any spelling of the skill's URI names the skill
+    index = findfirst(s -> s.uri == key, skills)
     index === nothing && return skill_not_found("Skill not found", params.uri)
     HandlerResult(response=JSONRPCResponse(
         id=ctx.request_id,
@@ -149,7 +150,7 @@ function handle_read_resource_directory(ctx::RequestContext,
                                         params::ReadResourceDirectoryParams)::HandlerResult
     children = nothing
     for skill in skill_catalog(ctx.server).skills
-        children = skill_directory_children(skill, params.uri)
+        children = skill_directory_children(skill, skill_uri_key(params.uri))
         children === nothing || break
     end
     children === nothing && return skill_not_found("Not a directory resource", params.uri)
@@ -166,9 +167,11 @@ end
     read_skill_file(catalog::SkillCatalog, uri::String) -> Union{Nothing,Vector{LittleDict{String,Any}}}
 
 The `resources/read` contents for a skill file: exactly one entry, carrying the
-requested `uri` and the file's bytes as `text` (valid UTF-8) or a base64 `blob`.
-These are the bytes its manifest digest and size describe. `nothing` when no
-registered skill has a file at `uri`.
+file's URI as the skill's manifest lists it and the file's bytes as `text` (valid
+UTF-8) or a base64 `blob`. These are the bytes its manifest digest and size
+describe. A request that spells the URI differently (an uppercase authority, a
+percent-escaped letter) reads the same file. `nothing` when no registered skill
+has a file at `uri`.
 
 # Arguments
 - `catalog::SkillCatalog`: The published catalog
@@ -178,7 +181,7 @@ registered skill has a file at `uri`.
 - The contents array, or `nothing`
 """
 function read_skill_file(catalog::SkillCatalog, uri::String)
-    file = get(catalog.files, uri, nothing)
+    file = get(catalog.files, skill_uri_key(uri), nothing)
     file === nothing && return nothing
     entry = LittleDict{String,Any}("uri" => file.uri, "mimeType" => file.mime_type)
     if file.text

@@ -166,11 +166,12 @@ function parse_request(raw::JSON3.Object)::Request
     # send_progress) and the modern-era (2026-07-28+) per-request protocol fields.
     # A present io.modelcontextprotocol/protocolVersion STRING marks the request as
     # modern-era and routes it through handle_modern_request. All _meta values are
-    # attacker-controlled: a non-object _meta is ignored, non-string versions are
-    # treated as absent, and the capability/info objects are kept as raw parsed
-    # views (no re-encoding copy).
+    # attacker-controlled: a non-object _meta is ignored, a version that is present
+    # but not a string is recorded as such (dispatch answers -32602), and the
+    # capability/info objects are kept as raw parsed views (no re-encoding copy).
     progress_token = nothing
     protocol_version = nothing
+    has_protocol_version = false
     client_capabilities = nothing
     client_info = nothing
     log_level = nothing
@@ -182,6 +183,7 @@ function parse_request(raw::JSON3.Object)::Request
                 progress_token = meta.progressToken
             end
             if haskey(meta, Symbol(META_PROTOCOL_VERSION))
+                has_protocol_version = true
                 v = meta[Symbol(META_PROTOCOL_VERSION)]
                 v isa AbstractString && (protocol_version = String(v))
             end
@@ -238,7 +240,8 @@ function parse_request(raw::JSON3.Object)::Request
             catch
                 nothing
             end
-        elseif protocol_version !== nothing || method == "completion/complete" ||
+        elseif protocol_version !== nothing || has_protocol_version ||
+               method == "completion/complete" ||
                method in ("skills/list", "skills/get", "resources/directory/read")
             # Modern-era requests — and completion/complete and the Skills
             # extension methods in EITHER era, whose
@@ -279,6 +282,7 @@ function parse_request(raw::JSON3.Object)::Request
         meta = RequestMeta(
             progress_token = progress_token,
             protocol_version = protocol_version,
+            has_protocol_version = has_protocol_version,
             client_capabilities = client_capabilities,
             client_info = client_info,
             log_level = log_level,

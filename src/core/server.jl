@@ -62,15 +62,10 @@ function register!(server::Server, prompt::MCPPrompt)
     server
 end
 
-# The part of a URI template before its first variable
-template_literal_prefix(template::ResourceTemplate)::String =
-    String(first(split(template.uri_template, '{')))
-
 function register!(server::Server, template::ResourceTemplate)
     lock(server.skills_lock) do
-        literal = template_literal_prefix(template)
         for skill in skill_catalog(server).skills
-            (literal == skill.root || startswith(literal, skill.root * "/")) && throw(ArgumentError(
+            template_inside_skill_root(template.uri_template, skill.root) && throw(ArgumentError(
                 "the template $(template.uri_template) lies inside the registered skill $(skill.uri); only the skill's own files are served there"))
         end
         push!(server.resource_templates, template)
@@ -105,13 +100,12 @@ function register!(server::Server, skill::MCPSkill)
         end
         # The skill's root must be free: a resource or template already serving a
         # URI inside it would be readable there without being in the manifest
-        inside(uri) = uri == owned.root || startswith(uri, owned.root * "/")
         for resource in server.resources
-            hasproperty(resource, :uri) && inside(string(resource.uri)) && throw(ArgumentError(
+            hasproperty(resource, :uri) && uri_inside_skill_root(owned.root, string(resource.uri)) && throw(ArgumentError(
                 "the registered resource $(resource.uri) lies inside skill $(owned.uri); only the skill's own files are served there"))
         end
         for template in server.resource_templates
-            inside(template_literal_prefix(template)) && throw(ArgumentError(
+            template_inside_skill_root(template.uri_template, owned.root) && throw(ArgumentError(
                 "the registered template $(template.uri_template) lies inside skill $(owned.uri); only the skill's own files are served there"))
         end
         files = copy(catalog.files)
@@ -122,17 +116,9 @@ function register!(server::Server, skill::MCPSkill)
                                  catalog.listing_bytes + entry_bytes)
 
         # The extension depends on Resources: a server declaring it must declare
-        # the resources capability too. The configuration is replaced, not
-        # mutated (its capability vector may be shared with another server), and
-        # BEFORE the catalog: a reader that looks at the catalog first and the
-        # configuration second never sees skills without resources
-        if !any(c -> c isa ResourceCapability, server.config.capabilities)
-            cfg = server.config
-            server.config = ServerConfig(
-                name = cfg.name, version = cfg.version, description = cfg.description,
-                capabilities = Capability[cfg.capabilities..., ResourceCapability()],
-                instructions = cfg.instructions, title = cfg.title, icons = cfg.icons)
-        end
+        # the resources capability too. That follows from the catalog (see
+        # `server_capabilities`), so this one assignment publishes the skill and
+        # the capability together and the configuration is left as it was
         @atomic server.skill_catalog = published
         # Advice that only became true because another registration got in
         # between (two that cross a limit together)
@@ -206,7 +192,8 @@ function process_message(server::Server, state::ServerState, message::String;
     # requests) may deliver log records to the client again. Modern requests keep
     # the suppression the loop armed; handle_modern_request re-asserts it for
     # callers that don't go through the loop.
-    if !(parsed isa JSONRPCRequest && parsed.meta.protocol_version !== nothing)
+    if !(parsed isa JSONRPCRequest &&
+         (parsed.meta.protocol_version !== nothing || parsed.meta.has_protocol_version))
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
 

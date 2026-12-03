@@ -341,14 +341,14 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
         @debug "Version negotiation" client_requested=client_version negotiated=negotiated_version
     end
 
-    # Skills first, capabilities second: registration publishes the resources
-    # capability before the catalog, so a server seen with skills here is seen
-    # with resources below
+    # Skills first, capabilities second: the catalog only grows, and the
+    # resources capability follows from it, so a server seen with skills here is
+    # seen with resources below
     skills_on = skills_enabled(ctx.server)
 
     # Get full capabilities including available tools and resources
     current_capabilities = capabilities_to_protocol(
-        ctx.server.config.capabilities,
+        server_capabilities(ctx.server),
         ctx.server
     )
 
@@ -2120,8 +2120,10 @@ function handle_request(server::Server, state::ServerState, request::Request;
     # below this branch is the legacy (initialize-handshake) era. server/discover is
     # modern-only, so it always routes modern — a discover missing its required _meta
     # fields must get the modern validation error (-32602), not fall through to the
-    # legacy era's "unknown method".
-    if request.meta.protocol_version !== nothing || request.method == "server/discover"
+    # legacy era's "unknown method". A version that is present but not a string
+    # goes there too, to be refused: it is not a legacy request.
+    if request.meta.protocol_version !== nothing || request.meta.has_protocol_version ||
+       request.method == "server/discover"
         return handle_modern_request(server, state, request; authenticated_user=authenticated_user,
                                      param_headers=param_headers)
     end

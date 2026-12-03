@@ -32,6 +32,9 @@ A non-`nothing` `protocol_version` marks the request as modern-era (stateless, n
 Base.@kwdef struct RequestMeta
     progress_token::Union{ProgressToken,Nothing} = nothing
     protocol_version::Union{String,Nothing} = nothing
+    # The version key was present, whatever its type: present but not a string is
+    # rejected (-32602), not served as a legacy request
+    has_protocol_version::Bool = false
     client_capabilities::Any = nothing
     client_info::Any = nothing
     log_level::Union{String,Nothing} = nothing

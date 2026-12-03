@@ -120,7 +120,20 @@ skill's folder is served as an ordinary supporting file.
 Everything under a skill's URI belongs to the skill. A resource or resource template
 registered there is an error, in either order, and a read of a URI under a skill
 that is not one of its files finds nothing: a host verifies what it reads against
-the skill's file list, so nothing else may be served from inside it.
+the skill's file list, so nothing else may be served from inside it. URIs are
+compared as equivalent spellings of one URI are: `skill://ACME/billing/refunds/x`
+and `skill://acme/billing/refunds/%78` are inside `skill://acme/billing/refunds`,
+and a read of either spelling of a skill file returns that file. A template that
+could reach into a skill only through a variable (`skill://{team}/refunds/x`) can
+be registered, but it never answers for a URI inside a skill.
+
+Only a skill's root and the folders inside it are directories:
+`resources/directory/read` on a prefix level (`skill://acme`, `skill://acme/billing`)
+is not served.
+
+Two frontmatter keys are refused at every depth, `<<` and `__proto__`: a host's
+YAML reader may take them for a merge instruction or an object prototype instead of
+a key, and the skill would then fail the host's comparison of header and listing.
 
 ### Limits
 

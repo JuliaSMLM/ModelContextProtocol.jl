@@ -137,7 +137,9 @@ directory's `SKILL.md` is replaced, not parsed: pass its fields by keyword.
 - `frontmatter`: Further frontmatter fields as JSON-compatible values. The Agent
   Skills fields are checked: `license`, `compatibility` (at most 500 characters)
   and `allowed-tools` are strings; `metadata` maps strings to strings
-- `_meta`: Optional `_meta` for the skill entry; keys defined for skills use the
+- `_meta`: Optional `_meta` for the skill entry. Its keys must be valid MCP `_meta`
+  keys (a name of letters, digits, `-`, `_` and `.`, optionally after a prefix such
+  as `com.example/`); keys defined for skills use the
   `io.modelcontextprotocol.skills/` prefix
 
 # Fields
@@ -146,11 +148,12 @@ directory's `SKILL.md` is replaced, not parsed: pass its fields by keyword.
 - `root::String`: URI of the skill's root directory
 - `frontmatter::LittleDict{String,Any}`: The complete frontmatter, as listed and as
   written to the served `SKILL.md`
-- `files::Vector{SkillFile}`: Every file of the skill, `SKILL.md` first
-- `directories::Vector{String}`: Every directory inside the skill, relative to its
-  root, including empty ones
 - `_meta`: As given
-- `seal::String`: A digest of all of the above, checked at registration
+
+Internal, not part of the interface: `files` (every file of the skill, `SKILL.md`
+first), `directories` (every directory inside the skill, relative to its root,
+including empty ones) and `seal` (a digest of all of the above, checked at
+registration).
 
 The fields describe the snapshot; a skill changed after construction is refused at
 registration, and the server serves its own copy.
@@ -267,9 +270,13 @@ function MCPSkill(; description::AbstractString,
     for rel in keys(raw_files)
         isvalid(rel) && !any(iscntrl, rel) || throw(ArgumentError(
             "skill '$name': a file name is not valid UTF-8 text: $(repr(rel))"))
-        parts = split(rel, '/')
-        for depth in 1:(length(parts) - 1)
-            push!(directories, join(parts[1:depth], "/"))
+        # Its ancestors, from the nearest up, stopping at one already known (whose
+        # own ancestors are then known too)
+        parent = rel
+        while (cut = findlast('/', parent)) !== nothing
+            parent = parent[1:prevind(parent, cut)]
+            parent in directories && break
+            push!(directories, parent)
         end
     end
     for rel in vcat(collect(keys(raw_files)), ["SKILL.md"])
@@ -284,6 +291,10 @@ function MCPSkill(; description::AbstractString,
     end
 
     fm = skill_frontmatter(name, String(description), frontmatter)
+    # The header holds every frontmatter string at least once: a frontmatter that
+    # cannot fit is refused before a header of that size is written
+    frontmatter_text_bytes(fm) + sizeof(skill_body) > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
+        "skill '$name': the frontmatter and SKILL.md total more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
     header = skill_frontmatter_header(fm)
     raw_files["SKILL.md"] = header * lstrip(skill_body, ['\r', '\n'])
 
@@ -334,11 +345,23 @@ function MCPSkill(; description::AbstractString,
     built
 end
 
-# The entry's `_meta`, checked like frontmatter: it is sent in every listing, so
-# it must be JSON data now, not fail when a client asks
+# A `_meta` key as MCP defines it: an optional prefix (labels separated by dots,
+# each starting with a letter and ending with a letter or digit, then a slash)
+# and a name that is empty or starts and ends with a letter or digit
+const META_KEY_PATTERN = r"\A(?:[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*/)?(?:[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)?\z"
+
+# The entry's `_meta`: it is sent in every listing, so it must be JSON data now,
+# not fail when a client asks, and its keys must be valid MCP `_meta` keys. It
+# never reaches the SKILL.md header, so the header's limit on key length does not
+# apply to the objects inside it
 skill_entry_meta(::Nothing) = nothing
 function skill_entry_meta(meta::AbstractDict)::Dict{String,Any}
-    Dict{String,Any}(skill_json_value(meta, "_meta"))
+    checked = Dict{String,Any}(skill_json_value(meta, "_meta"; header_keys = false))
+    for key in keys(checked)
+        occursin(META_KEY_PATTERN, key) || throw(ArgumentError(
+            "_meta key $(repr(key)) is not a valid MCP `_meta` key: use a name of letters, digits, '-', '_' and '.', optionally after a prefix such as \"com.example/\""))
+    end
+    checked
 end
 
 Base.show(io::IO, s::MCPSkill) =
@@ -367,10 +390,125 @@ end
 SkillCatalog() = SkillCatalog(MCPSkill[], Dict{String,SkillFile}(), 0)
 
 """
+    skill_uri_key(uri::AbstractString) -> String
+
+The form in which a URI is compared with skill URIs. Two spellings of one URI
+compare equal here: for a `skill://` URI the scheme and authority are lowercased,
+percent-escapes of letters, digits, `-`, `.` and `_` are decoded and the rest
+written with uppercase hex digits, and `.` and `..` path segments are resolved
+(RFC 3986, section 6.2.2). Any other URI is returned unchanged.
+
+The form is the one this package writes: a skill's URI and its files' URIs are
+their own keys. That is why `~`, the one unreserved character the package's URIs
+escape, is written `%7E` here, where RFC 3986 would decode it; `~` and `%7E`
+compare equal either way.
+
+# Arguments
+- `uri::AbstractString`: A URI as registered or as requested
+
+# Returns
+- `String`: The comparison form
+"""
+function skill_uri_key(uri::AbstractString)::String
+    text = String(uri)
+    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", text)
+    (m === nothing || lowercase(m.captures[1]) != "skill") && return text
+    rest = text[(1 + ncodeunits(m.match)):end]
+    cut = findfirst(in(('?', '#')), rest)
+    hier = cut === nothing ? rest : rest[1:prevind(rest, cut)]
+    tail = cut === nothing ? "" : rest[cut:end]
+    slash = findfirst('/', hier)
+    authority = slash === nothing ? hier : hier[1:prevind(hier, slash)]
+    path = slash === nothing ? "" : hier[slash:end]
+    "skill://" * normalize_percent_escapes(authority, true) *
+        resolve_dot_segments(normalize_percent_escapes(path, false)) * tail
+end
+
+# The characters this package's URIs leave unescaped: letters, digits, `-`, `.`
+# and `_` (RFC 3986's unreserved set without `~`)
+uri_written_plain(b::UInt8)::Bool =
+    (0x61 <= b <= 0x7a) || (0x41 <= b <= 0x5a) || (0x30 <= b <= 0x39) ||
+    b == 0x2d || b == 0x2e || b == 0x5f
+
+# Decode percent-escapes of the characters written plain, write the other escapes
+# with uppercase hex digits and `~` as `%7E`; with `fold`, also lowercase ASCII
+# letters (the authority)
+function normalize_percent_escapes(part::AbstractString, fold::Bool)::String
+    bytes = codeunits(part)
+    n = length(bytes)
+    out = UInt8[]
+    sizehint!(out, n)
+    hex(b) = (0x30 <= b <= 0x39) ? b - 0x30 : (0x41 <= b <= 0x46) ? b - 0x37 :
+             (0x61 <= b <= 0x66) ? b - 0x57 : 0xff
+    lower(b) = (fold && 0x41 <= b <= 0x5a) ? b + 0x20 : b
+    i = 1
+    while i <= n
+        b = bytes[i]
+        if b == 0x25 && i + 2 <= n && hex(bytes[i + 1]) != 0xff && hex(bytes[i + 2]) != 0xff
+            value = (hex(bytes[i + 1]) << 4) | hex(bytes[i + 2])
+            if uri_written_plain(value)
+                push!(out, lower(value))
+            else
+                push!(out, 0x25, UInt8(uppercase(Char(bytes[i + 1]))), UInt8(uppercase(Char(bytes[i + 2]))))
+            end
+            i += 3
+        elseif b == 0x7e
+            push!(out, 0x25, 0x37, 0x45)
+            i += 1
+        else
+            push!(out, lower(b))
+            i += 1
+        end
+    end
+    String(out)
+end
+
+# RFC 3986 section 5.2.4, for a path that is empty or starts with `/`
+function resolve_dot_segments(path::String)::String
+    isempty(path) && return path
+    segments = split(path, '/')[2:end]
+    out = SubString{String}[]
+    for (i, segment) in enumerate(segments)
+        last_one = i == length(segments)
+        if segment == "."
+            last_one && push!(out, SubString(""))
+        elseif segment == ".."
+            isempty(out) || pop!(out)
+            last_one && push!(out, SubString(""))
+        else
+            push!(out, segment)
+        end
+    end
+    "/" * join(out, "/")
+end
+
+"""
+    uri_inside_skill_root(root::String, uri::AbstractString) -> Bool
+
+Whether `uri`, in any of its equivalent spellings and whatever query or fragment
+it carries, is a skill's root or lies under it.
+
+# Arguments
+- `root::String`: A skill's root URI
+- `uri::AbstractString`: A resource URI
+
+# Returns
+- `Bool`: true when the URI belongs to the skill's part of the URI space
+"""
+function uri_inside_skill_root(root::String, uri::AbstractString)::Bool
+    key = skill_uri_key(uri)
+    cut = findfirst(in(('?', '#')), key)
+    location = cut === nothing ? key : key[1:prevind(key, cut)]
+    location == root || startswith(location, root * "/")
+end
+
+"""
     skill_root_containing(catalog::SkillCatalog, uri::AbstractString) -> Union{Nothing,MCPSkill}
 
 The registered skill whose root is `uri` or contains it, if any. Everything under a
 skill's root belongs to that skill's snapshot: nothing else may be served there.
+URIs are compared as `skill_uri_key` writes them, so another spelling of a URI
+inside a skill is inside it too.
 
 # Arguments
 - `catalog::SkillCatalog`: The published catalog
@@ -381,9 +519,44 @@ skill's root belongs to that skill's snapshot: nothing else may be served there.
 """
 function skill_root_containing(catalog::SkillCatalog, uri::AbstractString)
     for skill in catalog.skills
-        (uri == skill.root || startswith(uri, skill.root * "/")) && return skill
+        uri_inside_skill_root(skill.root, uri) && return skill
     end
     nothing
+end
+
+"""
+    template_inside_skill_root(template::AbstractString, root::String) -> Bool
+
+Whether a URI template's own text places it at a skill's root or under it: the
+template has at least as many `/`-separated segments as the root, and each of its
+leading segments is literal text equal to the root's segment in that place
+(compared as `skill_uri_key` compares URIs). `skill://dept/reports/{file}` is
+inside `skill://dept/reports`. `skill://dept/reports{year}/index` is not: a
+variable stands for one or more characters, so `reports{year}` is never `reports`.
+
+A template that could match into a skill only through a variable
+(`skill://{team}/reports/x`) is not inside by this test and may be registered. It
+cannot answer for a URI inside a skill either way: `resources/read` serves
+everything under a skill's root from the skill's snapshot alone.
+
+# Arguments
+- `template::AbstractString`: An RFC 6570 level-1 URI template
+- `root::String`: A skill's root URI
+
+# Returns
+- `Bool`: true when every URI the template matches belongs to the skill
+"""
+function template_inside_skill_root(template::AbstractString, root::String)::Bool
+    theirs = split(template, '/')
+    ours = split(root, '/')
+    length(theirs) >= length(ours) || return false
+    for (i, (segment, target)) in enumerate(zip(theirs, ours))
+        occursin('{', segment) && return false
+        # Segments 1 to 3 are the scheme, the empty text between the two slashes
+        # and the authority: those compare without regard to case
+        normalize_percent_escapes(segment, i <= 3) == target || return false
+    end
+    true
 end
 
 """
@@ -404,7 +577,37 @@ content is read: a folder chosen by mistake fails fast instead of being loaded.
 - The files (relative path => bytes, as a string) and the relative directory paths
 """
 function read_skill_directory(dir::String)::Tuple{Dict{String,String},Set{String}}
-    paths = Tuple{String,String,Int}[]   # (relative path, full path, measured size)
+    entries, directories = scan_skill_directory(dir)
+    found = Dict{String,String}()
+    for entry in entries
+        found[entry.rel] = read_scanned_skill_file(dir, entry)
+    end
+    found, directories
+end
+
+# One regular file seen while walking a skill directory: its path relative to the
+# directory, its full path, and what `lstat` said about it then
+struct ScannedSkillFile
+    rel::String
+    full::String
+    seen::Base.Filesystem.StatStruct
+end
+
+"""
+    scan_skill_directory(dir::String) -> Tuple{Vector{ScannedSkillFile},Set{String}}
+
+Walk a skill directory without reading any content: collect the regular files to
+publish, with what `lstat` reported for each, and every directory inside it. The
+extension's limits are applied here, from the measured sizes.
+
+# Arguments
+- `dir::String`: The skill directory
+
+# Returns
+- The files to read and the relative directory paths
+"""
+function scan_skill_directory(dir::String)::Tuple{Vector{ScannedSkillFile},Set{String}}
+    entries = ScannedSkillFile[]
     directories = Set{String}()
     total = 0
     for (parent, dirs, names) in walkdir(dir; follow_symlinks=false)
@@ -418,29 +621,54 @@ function read_skill_directory(dir::String)::Tuple{Dict{String,String},Set{String
         end
         for n in names
             full = joinpath(parent, n)
-            (islink(full) || !isfile(full)) && continue
+            # One `lstat` answers all three questions (a link? a regular file? how
+            # large?) about the same directory entry
+            seen = lstat(full)
+            (islink(seen) || !isfile(seen)) && continue
             rel = join(splitpath(relpath(full, dir)), "/")
             hidden(rel) && continue
-            measured = filesize(full)
-            push!(paths, (rel, full, measured))
-            length(paths) > SKILL_MAX_RESOURCES && throw(ArgumentError(
+            push!(entries, ScannedSkillFile(rel, full, seen))
+            length(entries) > SKILL_MAX_RESOURCES && throw(ArgumentError(
                 "skill directory $dir has more than $SKILL_MAX_RESOURCES files, the extension's limit per skill"))
-            total += measured
+            total += filesize(seen)
             total > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
                 "skill directory $dir holds more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
         end
     end
-    # Each read asks for the size that was measured, plus one byte: a file that
-    # grew since then is seen (and refused) without reading more of it, and no
-    # read allocates more than its file needs
-    found = Dict{String,String}()
-    for (rel, full, measured) in paths
-        content = open(io -> read(io, measured + 1), full)
-        length(content) > measured && throw(ArgumentError(
-            "skill directory $dir: $(repr(rel)) changed while the skill was being read"))
-        found[rel] = String(content)
+    entries, directories
+end
+
+"""
+    read_scanned_skill_file(dir::String, entry::ScannedSkillFile) -> String
+
+Read one file found by `scan_skill_directory`, and only that file. The path is
+opened again here, some time after the walk, and by then it may name something
+else: the file, or a directory above it, replaced by a symbolic link to a file
+outside the skill directory. So the opened file is compared with the one the walk
+saw (same device and inode, still a regular file) before a byte is read, and a
+difference is refused. The read asks for the measured size plus one byte: a file
+that grew since then is refused without reading more of it, and no read allocates
+more than its file needs.
+
+# Arguments
+- `dir::String`: The skill directory, for the error message
+- `entry::ScannedSkillFile`: The file as the walk saw it
+
+# Returns
+- `String`: The file's bytes, as a string
+"""
+function read_scanned_skill_file(dir::String, entry::ScannedSkillFile)::String
+    changed() = throw(ArgumentError(
+        "skill directory $dir: $(repr(entry.rel)) changed while the skill was being read"))
+    measured = filesize(entry.seen)
+    content = open(entry.full) do io
+        opened = stat(fd(io))
+        (isfile(opened) && opened.device == entry.seen.device &&
+         opened.inode == entry.seen.inode) || changed()
+        read(io, measured + 1)
     end
-    found, directories
+    length(content) > measured && changed()
+    String(content)
 end
 
 """
@@ -495,9 +723,41 @@ byte-order mark.
 - `String`: The body after the header
 """
 function strip_frontmatter_header(text::String)::String
-    startswith(text, '﻿') && (text = text[nextind(text, 1):end])
-    m = match(r"\A---[ \t]*(?:\r\n|\n|\r)(?:.*?(?:\r\n|\n|\r))??---[ \t]*(?:\r\n|\n|\r|\z)"s, text)
-    m === nothing ? text : text[(1 + ncodeunits(m.match)):end]
+    startswith(text, '\ufeff') && (text = text[nextind(text, 1):end])
+    # Scanned line by line, so the time is linear in the header's size whatever
+    # it holds (a pattern with a lazy match over the whole header runs into the
+    # regex engine's limits on a large one)
+    bytes = codeunits(text)
+    n = length(bytes)
+    pos = delimiter_line_end(bytes, 1, false)
+    pos == 0 && return text
+    while pos <= n
+        stop = delimiter_line_end(bytes, pos, true)
+        stop == 0 || return text[stop:end]
+        # On to the start of the next line
+        while pos <= n && bytes[pos] != 0x0a && bytes[pos] != 0x0d
+            pos += 1
+        end
+        pos > n && break
+        pos += (bytes[pos] == 0x0d && pos < n && bytes[pos + 1] == 0x0a) ? 2 : 1
+    end
+    text
+end
+
+# When a frontmatter delimiter line (`---`, then spaces or tabs) starts at byte `i`:
+# the index just past its line ending (`\r\n`, `\n` or `\r`), or past the end of
+# the text when `allow_end` and the text ends there. 0 when no such line starts at `i`
+function delimiter_line_end(bytes::AbstractVector{UInt8}, i::Int, allow_end::Bool)::Int
+    n = length(bytes)
+    (i + 2 <= n && bytes[i] == 0x2d && bytes[i + 1] == 0x2d && bytes[i + 2] == 0x2d) || return 0
+    j = i + 3
+    while j <= n && (bytes[j] == 0x20 || bytes[j] == 0x09)
+        j += 1
+    end
+    j > n && return allow_end ? n + 1 : 0
+    bytes[j] == 0x0a && return j + 1
+    bytes[j] == 0x0d && return (j < n && bytes[j + 1] == 0x0a) ? j + 2 : j + 1
+    0
 end
 
 """
@@ -530,6 +790,7 @@ function skill_frontmatter(name::String, description::String,
         (occursin(SKILL_KEY_PATTERN, key) && !occursin("--", key) &&
          length(key) <= SKILL_KEY_MAX_CHARS) || throw(ArgumentError(
             "invalid frontmatter key $(repr(key)): use at most $SKILL_KEY_MAX_CHARS letters, digits, '_' and single '-'"))
+        refuse_misread_key(key, "frontmatter")
         value = skill_json_value(skill_keyed_value(extra, key), "frontmatter.$key")
         if key in ("license", "compatibility", "allowed-tools")
             value isa String || throw(ArgumentError("frontmatter.$key must be a string"))
@@ -542,6 +803,18 @@ function skill_frontmatter(name::String, description::String,
         fm[key] = value
     end
     fm
+end
+
+# Two keys that a host's YAML reader may take for something other than a key,
+# however they are quoted in the header: `<<` (YAML's merge key, which pulls
+# another map's members into this one) and `__proto__` (which sets a JavaScript
+# object's prototype where a host builds objects from the parsed header). Either
+# would make the parsed header differ from the listed frontmatter, and a host
+# refuses a skill where the two differ. They are refused at every depth
+function refuse_misread_key(key::String, where::String)
+    key in ("<<", "__proto__") && throw(ArgumentError(
+        "$where has the key $(repr(key)), which YAML readers in some hosts do not read as an ordinary key; use another name"))
+    nothing
 end
 
 # The keys of a dictionary given by an author, as sorted strings. Keys are strings
@@ -559,20 +832,23 @@ skill_keyed_value(dict::AbstractDict, key::String) =
     haskey(dict, key) ? dict[key] : dict[Symbol(key)]
 
 """
-    skill_json_value(value, where::String) -> Any
+    skill_json_value(value, where::String; header_keys::Bool=true) -> Any
 
-Check that a frontmatter value is JSON-compatible and return it in a plain form
-(valid-UTF-8 strings, booleans, 64-bit integers, finite floats, `nothing`,
-vectors, and string-keyed ordered dictionaries with sorted keys).
+Check that a frontmatter or `_meta` value is JSON-compatible and return it in a
+plain form (valid-UTF-8 strings, booleans, 64-bit integers, finite floats,
+`nothing`, vectors, and string-keyed ordered dictionaries with sorted keys).
 
 # Arguments
 - `value`: The value to check
 - `where::String`: Its location, for the error message
+- `header_keys::Bool`: Whether dictionary keys must also fit the length a YAML
+  parser accepts for a key in the `SKILL.md` header (frontmatter: yes; `_meta`,
+  which is never written there: no)
 
 # Returns
 - The normalized value
 """
-function skill_json_value(value, where::String)
+function skill_json_value(value, where::String; header_keys::Bool = true)
     if value isa AbstractString
         isvalid(String(value)) || throw(ArgumentError("$where is not valid UTF-8"))
         String(value)
@@ -588,19 +864,27 @@ function skill_json_value(value, where::String)
         isfinite(converted) || throw(ArgumentError("$where is not a finite 64-bit number"))
         converted
     elseif value isa AbstractVector
-        Any[skill_json_value(v, "$where[$i]") for (i, v) in enumerate(value)]
+        Any[skill_json_value(v, "$where[$i]"; header_keys) for (i, v) in enumerate(value)]
     elseif value isa AbstractDict
         out = LittleDict{String,Any}()
         for key in skill_string_keys(value, where)
-            (isvalid(key) && length(key) <= SKILL_KEY_MAX_CHARS) || throw(ArgumentError(
+            (isvalid(key) && (!header_keys || length(key) <= SKILL_KEY_MAX_CHARS)) || throw(ArgumentError(
                 "$where has a key that is not valid UTF-8 or is over $SKILL_KEY_MAX_CHARS characters"))
-            out[key] = skill_json_value(skill_keyed_value(value, key), "$where.$key")
+            header_keys && refuse_misread_key(key, where)
+            out[key] = skill_json_value(skill_keyed_value(value, key), "$where.$key"; header_keys)
         end
         out
     else
         throw(ArgumentError("$where must be a JSON value (string, number, boolean, nothing, vector or dictionary), got $(typeof(value))"))
     end
 end
+
+# The bytes of every string in a frontmatter value, keys included: a lower bound
+# on the size of the header written from it
+frontmatter_text_bytes(value)::Int =
+    value isa AbstractString ? sizeof(value) :
+    value isa AbstractDict ? sum(sizeof(k) + frontmatter_text_bytes(v) for (k, v) in value; init = 0) :
+    value isa AbstractVector ? sum(frontmatter_text_bytes, value; init = 0) : 0
 
 # How deeply a frontmatter value nests lists and maps (a scalar is 0)
 frontmatter_depth(value)::Int =
@@ -793,9 +1077,10 @@ function owned_skill(skill::MCPSkill)::MCPSkill
     (length(known) == length(directories) &&
      all(d -> isvalid(d) && !any(iscntrl, d) &&
               !any(p -> isempty(p) || p == "." || p == "..", split(d, '/')), directories)) || changed()
+    # The parent of every directory and file is present; every ancestor follows
     for path in Iterators.flatten((directories, (f.path for f in files)))
-        parts = split(path, '/')
-        all(depth -> join(parts[1:depth], "/") in known, 1:(length(parts) - 1)) || changed()
+        cut = findlast('/', path)
+        (cut === nothing || SubString(path, 1, prevind(path, cut)) in known) || changed()
     end
     any(f -> f.path in known, files) && changed()
 

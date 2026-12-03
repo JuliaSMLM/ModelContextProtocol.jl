@@ -13,11 +13,25 @@ Represent a running MCP server instance that manages resources, tools, and promp
 - `tools::Vector{Tool}`: Available tools
 - `prompts::Vector{MCPPrompt}`: Available prompts
 - `resource_templates::Vector{ResourceTemplate}`: Available resource templates
+- `subscriptions::DefaultDict{String,Vector{Subscription}}`: Resource subscription registry
+- `progress_trackers::Dict{Union{String,Int},Progress}`: Progress tracking for operations
+- `tasks::TaskStore`: Registry of server-side tasks (MCP Tasks, experimental)
+- `listen_subscriptions::SubscriptionRegistry`: Active modern-era `subscriptions/listen` streams
+- `active::Bool`: Whether the server is currently active
+- `task_notification_queue::Union{Channel{Any},Nothing}`: `notifications/tasks`
+  dispatch FIFO (set by `install_task_notifications!`, closed by `stop!`)
+- `tool_header_paths::Dict{String,Vector{Tuple{Vector{String},String}}}`: per-tool
+  SEP-2243 mirror tables — derived from the normalized schema by
+  `validate_tool_headers` and persisted by `register!`, read by the
+  `handle_modern_request` preflight
 - `skill_catalog::SkillCatalog`: The Skills extension's published state (skills and
   their files). Replaced whole by registration and read once per request with
   `skill_catalog(server)`; a non-empty catalog turns the extension on
 - `skills_lock::ReentrantLock`: Serializes the registration of skills, resources and
   resource templates, which share one URI space
+
+# Constructor
+- `Server(config::ServerConfig; transport=nothing)`: Creates a new server with the specified configuration
 """
 mutable struct Server
     config::ServerConfig
@@ -83,6 +97,29 @@ that value, so it sees one registration state throughout.
 - `SkillCatalog`: The current catalog
 """
 skill_catalog(server::Server)::SkillCatalog = @atomic server.skill_catalog
+
+"""
+    server_capabilities(server::Server) -> Vector{Capability}
+
+The capabilities the server has in effect: those it was configured with, and the
+resources capability whenever a skill is registered, because the Skills extension
+is served through Resources. The second part is derived from the published
+catalog on each call. Registering a skill therefore changes nothing in the
+server's configuration, and a request running during a registration reads either
+the state before it or the state after it.
+
+# Arguments
+- `server::Server`: The server
+
+# Returns
+- `Vector{Capability}`: The capabilities to advertise and to gate methods on
+"""
+function server_capabilities(server::Server)::Vector{Capability}
+    configured = server.config.capabilities
+    (isempty(skill_catalog(server).skills) || any(c -> c isa ResourceCapability, configured)) &&
+        return configured
+    Capability[configured..., ResourceCapability()]
+end
 
 # Pretty printing
 Base.show(io::IO, server::Server) = print(io, "MCP Server($(server.config.name), $(server.active ? "active" : "inactive"))")

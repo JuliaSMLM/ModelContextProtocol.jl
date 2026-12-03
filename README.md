@@ -44,8 +44,9 @@ server = mcp_server(
   legacy sessions, stateless per-request handling in the modern era
 - **Content types**: text, image, audio, embedded resources, and `resource_link` references
 - **Skills** (Skills extension, Beta): serve [Agent Skills](https://agentskills.io/)
-  from a folder with `MCPSkill(path = ..., description = ...)`; hosts that support the
-  extension, such as Claude Code, list and load them
+  from a folder with `MCPSkill(path = ..., description = ...)`, for hosts that support
+  the extension. Built against the checks Claude Code applies before it loads a skill;
+  a load in Claude Code has not been observed yet
 - **Structured tool output**: declare an `output_schema`, return `structuredContent`
 - **Tool annotations**: behavioral hints (`readOnlyHint`, `destructiveHint`, …) for client trust decisions
 - **Progress notifications**: long-running tools report progress via context-aware handlers

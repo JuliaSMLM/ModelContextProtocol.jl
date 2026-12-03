@@ -535,7 +535,7 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
   cooperative cancellation
 - **Skills extension (SEP-2640, `io.modelcontextprotocol/skills`, Beta)**:
   `MCPSkill(path=... | body=..., description=...)` registered via
-  `mcp_server(skills=...)`/`register!`. A skill is an immutable snapshot
+  `mcp_server(skills=...)`/`register!`. A skill is a sealed snapshot
   (`src/features/skills.jl`): files read once, digest/size computed from the served
   bytes, and the `SKILL.md` header WRITTEN by the package (`key: <JSON value>` lines,
   extra-escaped) from the same frontmatter `skills/list` reports — hosts deep-compare
@@ -550,7 +550,12 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
   skill file's URI cannot be taken by a resource (either order); the server serves
   its own copy of a registered skill; registration is serialized by a lock and
   published as one `SkillCatalog` (read with `skill_catalog(server)`); everything
-  under a skill's root URI is reserved for its snapshot. Tests read the
+  under a skill's root URI is reserved for its snapshot, with URIs compared in the
+  form `skill_uri_key` writes (scheme and authority lowercased, percent-escapes and
+  dot segments resolved). The `resources` capability a skill needs is derived from
+  the catalog by `server_capabilities(server)`: read capabilities through it, never
+  from `server.config.capabilities` directly, and never replace `server.config` at
+  registration. Frontmatter keys `<<` and `__proto__` are refused. Tests read the
   generated header with YAML.jl (a test-only dependency).
   Conformance `sep-2640-skills-*` pass 32/32, 6/6, 7/7. Claude Code reads skills only
   on a 2026-07-28 connection, and a stdio server slow to answer the first probe is

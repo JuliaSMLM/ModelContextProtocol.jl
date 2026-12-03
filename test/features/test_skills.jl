@@ -467,8 +467,10 @@
         a = MCPSkill(name = "alpha", description = "d", body = "b")
         @test register!(server, a) === server
         @test M.skills_enabled(server)
-        # the extension depends on Resources: the capability is declared for the author
-        @test any(c -> c isa M.ResourceCapability, server.config.capabilities)
+        # the extension depends on Resources: the capability is in effect for the
+        # author, derived from the catalog; the configuration is left as it was
+        @test any(c -> c isa M.ResourceCapability, M.server_capabilities(server))
+        @test !any(c -> c isa M.ResourceCapability, server.config.capabilities)
         # the same skill URI twice is refused; a same-named skill elsewhere warns
         @test_throws ArgumentError register!(server, MCPSkill(name = "alpha", description = "other", body = "x"))
         @test_logs (:warn, r"named 'alpha'") match_mode = :any register!(
@@ -567,8 +569,13 @@
         register!(server4, ResourceTemplate(name = "t", uri_template = "skill://kappa/{file}"))
         @test_throws r"lies inside" register!(server4, MCPSkill(name = "kappa", description = "d", body = "b"))
         # A template that only matches into a skill's root through a variable is
-        # not refused, but it cannot answer there: the read finds nothing
-        register!(server2, ResourceTemplate(name = "wide", uri_template = "skill://{name}/extra.txt"))
+        # not refused, but it cannot answer there. The template has a provider, and
+        # a URI beside the skill reaches it, so the miss below is the skill's guard
+        # and not a template that never answers
+        register!(server2, ResourceTemplate(name = "wide", uri_template = "skill://{name}/extra.txt",
+                                            data_provider = uri -> "from the template"))
+        beside = handle_read_resource(ctx, ReadResourceParams(uri = "skill://elsewhere/extra.txt"))
+        @test beside.response.result.contents[1]["text"] == "from the template"
         miss = handle_read_resource(ctx, ReadResourceParams(uri = gamma.root * "/extra.txt"))
         @test miss.error.code == M.ErrorCodes.RESOURCE_NOT_FOUND && miss.error.data["uri"] == gamma.root * "/extra.txt"
         # ...and a sibling whose name merely starts the same way is not inside
@@ -644,9 +651,9 @@
         one = mcp_server(name = "one", capabilities = shared)
         two = mcp_server(name = "two", capabilities = shared)
         register!(one, MCPSkill(name = "solo", description = "d", body = "b"))
-        @test any(c -> c isa M.ResourceCapability, one.config.capabilities)
-        @test !any(c -> c isa M.ResourceCapability, two.config.capabilities)
-        @test length(shared) == 1
+        @test any(c -> c isa M.ResourceCapability, M.server_capabilities(one))
+        @test !any(c -> c isa M.ResourceCapability, M.server_capabilities(two))
+        @test length(shared) == 1 && one.config.capabilities === shared
 
         # Concurrent registrations: every skill is published whole, exactly once
         busy = mcp_server(name = "busy")
@@ -666,6 +673,286 @@
             register!(wide, MCPSkill(name = "wide-$i", description = "d", body = "b",
                                      files = Dict("f$j-$blob.txt" => "x" for j in 1:100)))
         end
+    end
+
+    @testset "a large or oddly ended header is stripped in linear time" begin
+        strip_header = M.strip_frontmatter_header
+        # A header of 10 MB (inside the 16 MiB limit) is replaced like any other
+        big = "---\nold: " * ("x"^10_000_020) * "\n---\nbody\n"
+        @test strip_header(big) == "body\n"
+        for (text, body) in (
+                "---\na: 1\n---\nbody\n" => "body\n",
+                "---\r\na: 1\r\n---  \r\nbody" => "body",
+                "---\ra: 1\r---\t\rbody" => "body",
+                "﻿---\na\n---\nbody" => "body",
+                "---\n---" => "",
+                "---\n---\nbody" => "body",
+                "---\n----\n---\nbody" => "body",          # four hyphens are not a delimiter
+                "---\n a\n ---\n---\nbody" => "body",       # an indented --- is not one either
+                "---\nno closing line\n" => "---\nno closing line\n",
+                "--- x\na\n---\n" => "--- x\na\n---\n",    # text after the opening ---
+                "x\n---\na\n---\n" => "x\n---\na\n---\n",   # the block must open the file
+                "---" => "---",
+                "" => "")
+            @test strip_header(text) == body
+        end
+        # ...and a skill folder with such a header builds
+        mktempdir() do dir
+            write(joinpath(dir, "SKILL.md"), big)
+            s = MCPSkill(path = dir, name = "big-header", description = "d")
+            _, body = read_header(s.files[1].content)
+            @test strip(body) == "body"
+        end
+    end
+
+    @testset "a file swapped after the walk is not read" begin
+        if Sys.isunix()
+            mktempdir() do base
+                dir = joinpath(base, "skill")
+                mkpath(joinpath(dir, "references"))
+                write(joinpath(dir, "SKILL.md"), "body\n")
+                write(joinpath(dir, "references", "guide.md"), "guide")
+                write(joinpath(base, "outside.md"), "OUTER")        # same size as the guide
+                mkpath(joinpath(base, "elsewhere"))
+                write(joinpath(base, "elsewhere", "guide.md"), "OTHER")
+
+                # Unchanged, every scanned file reads back as it is on disk
+                entries, directories = M.scan_skill_directory(dir)
+                @test sort([e.rel for e in entries]) == ["SKILL.md", "references/guide.md"]
+                @test directories == Set(["references"])
+                guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
+                @test M.read_scanned_skill_file(dir, guide) == "guide"
+
+                # The file replaced by a link to a file outside the folder
+                rm(guide.full)
+                symlink(joinpath(base, "outside.md"), guide.full)
+                @test_throws r"changed while the skill was being read" M.read_scanned_skill_file(dir, guide)
+                rm(guide.full)
+                write(guide.full, "guide")
+
+                # Its folder replaced by a link to a folder outside
+                entries, _ = M.scan_skill_directory(dir)
+                guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
+                mv(joinpath(dir, "references"), joinpath(base, "moved-away"))
+                symlink(joinpath(base, "elsewhere"), joinpath(dir, "references"))
+                @test_throws r"changed while the skill was being read" M.read_scanned_skill_file(dir, guide)
+
+                # A file that grew since the walk is refused as before
+                rm(joinpath(dir, "references"))
+                mv(joinpath(base, "moved-away"), joinpath(dir, "references"))
+                entries, _ = M.scan_skill_directory(dir)
+                guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
+                open(io -> write(io, " and more"), guide.full, "a")
+                @test_throws r"changed while the skill was being read" M.read_scanned_skill_file(dir, guide)
+            end
+        end
+    end
+
+    @testset "one URI, however it is spelled" begin
+        key = M.skill_uri_key
+        @test key("SKILL://DEPT/reports/SKILL.md") == "skill://dept/reports/SKILL.md"
+        @test key("skill://d%45pt/reports/SKILL%2Emd") == "skill://dept/reports/SKILL.md"
+        @test key("skill://dept/x/../reports/./SKILL.md") == "skill://dept/reports/SKILL.md"
+        @test key("skill://dept/reports/a%2fb") == "skill://dept/reports/a%2Fb"   # an escaped slash stays escaped
+        @test key("skill://dept/reports/SKILL.MD") == "skill://dept/reports/SKILL.MD"  # the path keeps its case
+        @test key("skill://dept/reports?q=A/../b#F") == "skill://dept/reports?q=A/../b#F"
+        # `~` and its escape are one character; the key writes it as the package does
+        @test key("skill://dept/reports/a~b") == key("skill://dept/reports/a%7eb") == "skill://dept/reports/a%7Eb"
+        @test key("file:///A/../b") == "file:///A/../b"                            # other schemes are left alone
+        @test key("skill:dept/reports") == "skill:dept/reports"
+
+        # What the package serves is already in that form, odd file names included
+        odd = MCPSkill(name = "reports", prefix = "dept.x_1", description = "d", body = "b",
+                       files = Dict("my file.md" => "1", "q?#%.md" => "2", "ünï/ç.txt" => "3", "a~b/-_.md" => "4"))
+        @test key(odd.root) == odd.root
+        @test all(f -> key(f.uri) == f.uri, odd.files)
+
+        skill = MCPSkill(name = "reports", prefix = "dept", description = "d", body = "b",
+                         files = Dict("notes.md" => "n\n", "til~de/t~.md" => "tilde\n"))
+        spellings = ("skill://DEPT/reports/SKILL.md", "SKILL://dept/reports/SKILL.md",
+                     "skill://dept/reports/SKILL%2Emd", "skill://dept/other/../reports/SKILL.md",
+                     "skill://dept/reports/extra.txt", "skill://Dept/reports", "skill://dept/reports?x=1",
+                     "skill://dept/reports#top", "skill://DEPT/reports/sub/deeper.txt")
+        # A resource at any spelling of a URI inside the skill is refused, skill first...
+        first_skill = mcp_server(name = "spell-a", skills = skill)
+        for uri in spellings
+            @test_throws r"lies inside" register!(first_skill, MCPResource(
+                uri = uri, name = "r", data_provider = () -> "different"))
+        end
+        @test_throws r"lies inside" register!(first_skill, ResourceTemplate(
+            name = "t", uri_template = "skill://DEPT/re%70orts/{file}"))
+        # ...and resource first
+        for uri in spellings
+            taken = mcp_server(name = "spell-b", resources = MCPResource(
+                uri = uri, name = "r", data_provider = () -> "different"))
+            @test_throws r"lies inside" register!(taken, skill)
+        end
+        templated = mcp_server(name = "spell-c")
+        register!(templated, ResourceTemplate(name = "t", uri_template = "skill://DEPT/reports/{file}"))
+        @test_throws r"lies inside" register!(templated, skill)
+        # Beside the skill is not inside it
+        for uri in ("skill://dept/reports-2/SKILL.md", "skill://dept/Reports/SKILL.md",
+                    "skill://dept/reports%2Fx", "skill://dept", "skill://other/reports/SKILL.md")
+            @test register!(first_skill, MCPResource(uri = uri, name = "r", data_provider = () -> "x")) === first_skill
+        end
+
+        # Every spelling of a skill file's URI reads that file's bytes, and a
+        # resource forced in beside the skill under another spelling never answers
+        push!(first_skill.resources, MCPResource(
+            uri = "skill://DEPT/reports/SKILL.md", name = "forced", data_provider = () -> "different"))
+        state = ServerState()
+        call(method, params) = JSON3.read(process_message(first_skill, state, JSON3.write(Dict(
+            "jsonrpc" => "2.0", "id" => 1, "method" => method,
+            "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
+        for uri in spellings[1:4]
+            contents = call("resources/read", Dict("uri" => uri))["result"]["contents"]
+            @test length(contents) == 1
+            @test contents[1]["uri"] == skill.uri && contents[1]["text"] == skill.files[1].content
+            @test call("skills/get", Dict("uri" => uri))["result"]["skill"]["uri"] == skill.uri
+        end
+        for uri in ("skill://DEPT/reports/extra.txt", "skill://dept/reports/sub/../missing.md",
+                    "skill://dept/reports/SKILL.md?x=1")
+            @test call("resources/read", Dict("uri" => uri))["error"]["code"] == -32602
+        end
+        listed = call("resources/directory/read", Dict("uri" => "skill://DEPT/reports"))["result"]["resources"]
+        @test sort([r["uri"] for r in listed]) ==
+              ["skill://dept/reports/SKILL.md", "skill://dept/reports/notes.md", "skill://dept/reports/til%7Ede"]
+        # A name with `~`: the manifest's URI, and the same URI with the character
+        # written plainly, read the same file and list the same folder
+        tilde = skill.files[findfirst(f -> f.path == "til~de/t~.md", skill.files)]
+        @test tilde.uri == "skill://dept/reports/til%7Ede/t%7E.md"
+        for uri in (tilde.uri, "skill://dept/reports/til~de/t~.md", "skill://dept/reports/til%7ede/t~.md")
+            @test call("resources/read", Dict("uri" => uri))["result"]["contents"][1]["text"] == "tilde\n"
+        end
+        for uri in ("skill://dept/reports/til%7Ede", "skill://dept/reports/til~de")
+            @test [r["uri"] for r in call("resources/directory/read", Dict("uri" => uri))["result"]["resources"]] == [tilde.uri]
+        end
+    end
+
+    @testset "a template beside a skill is not taken for one inside it" begin
+        skill = MCPSkill(name = "reports", prefix = "dept", description = "d", body = "b")
+        inside = M.template_inside_skill_root
+        @test inside("skill://dept/reports/{file}", skill.root)
+        @test inside("skill://dept/reports/a/{b}/c", skill.root)
+        @test inside("skill://dept/reports", skill.root)
+        @test !inside("skill://dept/reports{year}/index", skill.root)   # reports2026 is not reports
+        @test !inside("skill://dept/{name}", skill.root)
+        @test !inside("skill://{team}/reports/x", skill.root)
+        @test !inside("skill://dept/reports-old/{file}", skill.root)
+        @test !inside("skill://dept", skill.root)
+        yearly(uri, vars) = "report for " * vars["year"]
+        # Registered in either order, and it serves what it matches
+        for skill_first in (true, false)
+            server = mcp_server(name = "yearly")
+            skill_first && register!(server, skill)
+            @test register!(server, ResourceTemplate(name = "yearly",
+                uri_template = "skill://dept/reports{year}/index", data_provider = yearly)) === server
+            skill_first || register!(server, skill)
+            state = ServerState()
+            call(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+                "jsonrpc" => "2.0", "id" => 1, "method" => method,
+                "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
+            @test call("resources/read", Dict("uri" => "skill://dept/reports2026/index"))["result"]["contents"][1]["text"] ==
+                  "report for 2026"
+            @test call("resources/read", Dict("uri" => skill.uri))["result"]["contents"][1]["text"] == skill.files[1].content
+        end
+    end
+
+    @testset "the resources capability follows from the catalog" begin
+        server = mcp_server(name = "caps", capabilities = M.Capability[M.ToolCapability()])
+        config = server.config
+        configured = config.capabilities
+        state = ServerState()
+        discover() = JSON3.read(process_message(server, state, JSON3.write(Dict(
+            "jsonrpc" => "2.0", "id" => 1, "method" => "server/discover",
+            "params" => Dict("_meta" => skills_meta())))))["result"]["capabilities"]
+        @test M.server_capabilities(server) === configured
+        @test !haskey(discover(), "resources")
+        @test !M.modern_method_available(server, "resources/list")
+        register!(server, MCPSkill(name = "first", description = "d", body = "b"))
+        # Nothing in the configuration was replaced or changed: one publication
+        # (the catalog) carries the skill and the capability together
+        @test server.config === config && config.capabilities === configured
+        @test length(configured) == 1
+        @test count(c -> c isa M.ResourceCapability, M.server_capabilities(server)) == 1
+        @test haskey(discover(), "resources")
+        @test haskey(discover()["extensions"], "io.modelcontextprotocol/skills")
+        @test M.modern_method_available(server, "resources/list")
+        # A server that declared resources itself keeps its own declaration
+        own = mcp_server(name = "own", capabilities = M.Capability[M.ResourceCapability(list_changed = true)],
+                         skills = MCPSkill(name = "s", description = "d", body = "b"))
+        @test M.server_capabilities(own) === own.config.capabilities
+        @test M.list_changed_declared(own, :resources)
+        @test !M.list_changed_declared(server, :resources)
+
+        # Requests served while the first skill is registered see the state before
+        # or the state after, never skills without resources
+        for _ in 1:20
+            busy = mcp_server(name = "busy-caps", capabilities = M.Capability[M.ToolCapability()])
+            seen = Channel{Tuple{Bool,Bool}}(Inf)
+            reader = Threads.@spawn begin
+                for _ in 1:200
+                    skills_on = M.skills_enabled(busy)
+                    resources_on = any(c -> c isa M.ResourceCapability, M.server_capabilities(busy))
+                    put!(seen, (skills_on, resources_on))
+                end
+            end
+            register!(busy, MCPSkill(name = "late", description = "d", body = "b"))
+            wait(reader)
+            close(seen)
+            @test all(pair -> !pair[1] || pair[2], collect(seen))
+        end
+    end
+
+    @testset "_meta keys follow the MCP grammar; two frontmatter keys are refused" begin
+        ok(; kwargs...) = MCPSkill(; name = "keys", description = "d", body = "b", kwargs...)
+        for good in ("score", "a.b_c-d", "x", "", "com.example/", "com.example/name",
+                     "io.modelcontextprotocol.skills/x", "a-b.c9/n.m_o-p")
+            @test ok(_meta = Dict(good => 1))._meta == Dict(good => 1)
+        end
+        for bad in ("com.example/bad/key", "-name", "name-", "com..example/x", "9com.example/x",
+                    "com.example-/x", "a b", "<<", "ключ", "name\n")
+            @test_throws r"not a valid MCP `_meta` key" ok(_meta = Dict(bad => 1))
+        end
+        # Objects inside `_meta` are plain JSON: their keys are not header keys
+        long = "k"^2000
+        @test ok(_meta = Dict("x" => Dict(long => Dict("<<" => 1, "a/b/c" => 2))))._meta["x"][long]["<<"] == 1
+        # In the frontmatter, `<<` and `__proto__` are refused at every depth
+        @test_throws r"__proto__" ok(frontmatter = Dict("__proto__" => "x"))
+        @test_throws r"<<" ok(frontmatter = Dict("metadata" => Dict("<<" => "v")))
+        @test_throws r"<<" ok(frontmatter = Dict("x-config" => Dict("<<" => Dict("a" => "1"))))
+        @test_throws r"__proto__" ok(frontmatter = Dict("x-config" => [Dict("deep" => Dict("__proto__" => 1))]))
+        # ...as values they are ordinary strings
+        s = ok(frontmatter = Dict("x-config" => ["<<", "__proto__"]))
+        header, _ = read_header(s.files[1].content)
+        @test header["x-config"] == ["<<", "__proto__"]
+        # A skill given such a key after construction does not register
+        late = ok(frontmatter = Dict("x-config" => Dict("a" => "1")))
+        late.frontmatter["x-config"]["<<"] = "v"
+        @test_throws r"changed after it was constructed" register!(mcp_server(name = "late-key"), late)
+    end
+
+    @testset "size extremes cost what they need" begin
+        # A frontmatter that cannot fit is refused before its header is written
+        huge = "x"^(16 * 1024 * 1024 + 1)
+        @test_throws r"frontmatter and SKILL.md total more than" MCPSkill(
+            name = "huge", description = "d", body = "b", frontmatter = Dict("license" => huge))
+        refusal = @allocated try
+            MCPSkill(name = "huge", description = "d", body = "b", frontmatter = Dict("license" => huge))
+        catch
+        end
+        @test refusal < 4 * 1024 * 1024
+        # A file under many folders: every level is listed once, and building it
+        # does not redo each ancestor for each level
+        deep = join(fill("d", 128), "/") * "/leaf.md"
+        s = MCPSkill(name = "deep", description = "d", body = "b", files = Dict(deep => ""))
+        @test length(s.directories) == 128
+        @test s.directories[end] == join(fill("d", 128), "/")
+        server = mcp_server(name = "deep", skills = s)
+        @test M.skill_directory_children(M.skill_catalog(server).skills[1],
+                                         s.root * "/" * join(fill("d", 128), "/"))[1]["uri"] == s.files[2].uri
+        MCPSkill(name = "deep", description = "d", body = "b", files = Dict(deep => ""))   # compiled
+        @test (@allocated MCPSkill(name = "deep", description = "d", body = "b", files = Dict(deep => ""))) < 4 * 1024 * 1024
     end
 
     @testset "no skills: the extension is absent" begin
@@ -766,13 +1053,24 @@
         state = ServerState()
         raw(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params))))
-        # No initialize yet, and a _meta whose version is not a string is not a
-        # modern request: the skills methods are not served
-        r = raw("skills/list", Dict("_meta" => Dict(
-            "io.modelcontextprotocol/protocolVersion" => 20260728,
-            "io.modelcontextprotocol/clientCapabilities" => Dict())))
-        @test haskey(r, "error")
+        # No initialize yet: the skills methods are not served
         @test raw("skills/list", Dict())["error"]["code"] == -32601
+        # A _meta whose version is present but not a string is the client's error,
+        # before a session is negotiated and after: it is never answered as a
+        # legacy request
+        mistyped(version) = raw("skills/list", Dict("_meta" => Dict(
+            "io.modelcontextprotocol/protocolVersion" => version,
+            "io.modelcontextprotocol/clientCapabilities" => Dict())))
+        for version in (20260728, nothing, ["2026-07-28"])
+            @test mistyped(version)["error"]["code"] == -32602
+        end
+        raw("initialize", Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
+                               "clientInfo" => Dict("name" => "t", "version" => "1")))
+        @test haskey(raw("skills/list", Dict())["result"], "skills")
+        for version in (20260728, nothing, ["2026-07-28"])
+            r = mistyped(version)
+            @test !haskey(r, "result") && r["error"]["code"] == -32602
+        end
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
 end

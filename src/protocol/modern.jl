@@ -198,11 +198,11 @@ shared caches and do not match the modern ServerCapabilities shape.
 - `HandlerResult`: The discovery result
 """
 function handle_discover(ctx::RequestContext)::HandlerResult
-    # Skills first, capabilities second: registration publishes the resources
-    # capability before the catalog, so skills seen here imply resources below
+    # Skills first, capabilities second: the catalog only grows, and the
+    # resources capability follows from it, so skills seen here imply resources below
     skills_on = skills_enabled(ctx.server)
     caps = LittleDict{String,Any}()
-    for c in ctx.server.config.capabilities
+    for c in server_capabilities(ctx.server)
         if c isa ToolCapability
             d = LittleDict{String,Any}()
             c.list_changed && (d["listChanged"] = true)
@@ -365,7 +365,7 @@ function modern_method_available(server::Server, method::String)::Bool
     method in SKILLS_METHODS && return skills_enabled(server)
     cap = MODERN_METHODS[method]
     cap === nothing && return true
-    any(c -> c isa cap, server.config.capabilities)
+    any(c -> c isa cap, server_capabilities(server))
 end
 
 """
@@ -418,6 +418,19 @@ function handle_modern_request(server::Server, state::ServerState, request::Requ
     task_local_storage(:mcp_suppress_log_notifications, true)
 
     version = request.meta.protocol_version
+
+    # A version that was sent but is not a string (a number, null, an object) is
+    # the client's error. It is never read as "no version", which would hand the
+    # request to a legacy session and answer it under another era's rules
+    if version === nothing && request.meta.has_protocol_version
+        return JSONRPCError(
+            id = request.id,
+            error = ErrorInfo(
+                code = ErrorCodes.INVALID_PARAMS,
+                message = "Invalid _meta field: $(META_PROTOCOL_VERSION) must be a string"
+            )
+        )
+    end
 
     # server/discover routes here even without modern _meta (it exists in no other
     # era); a missing protocolVersion is a missing REQUIRED field -> Invalid params
