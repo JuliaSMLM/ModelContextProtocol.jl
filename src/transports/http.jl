@@ -1058,6 +1058,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         local is_client_response = false
         local is_invalid = false
         local is_modern = false
+        local marker_mistyped = false
         local modern_version::Union{String,Nothing} = nothing
         local parsed_msg = nothing
         try
@@ -1079,6 +1080,12 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     if v isa AbstractString
                         is_modern = true
                         modern_version = String(v)
+                    elseif haskey(msg.params._meta, Symbol(META_PROTOCOL_VERSION))
+                        # The version key is there but its value is not a string
+                        # (a number, null, an object): the message claims the
+                        # modern era and is malformed. It is refused below, before
+                        # any session is checked or created
+                        marker_mistyped = true
                     end
                 end
             end
@@ -1096,7 +1103,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         header_claims_modern = any(strip(String(v)) in MODERN_PROTOCOL_VERSIONS
                                    for (k, v) in HTTP.headers(request)
                                    if lowercase(String(k)) == "mcp-protocol-version")
-        claims_modern = is_modern || header_claims_modern
+        claims_modern = is_modern || header_claims_modern || marker_mistyped
 
         if is_invalid
             HTTP.setstatus(stream, 400)
@@ -1138,7 +1145,13 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         if (claims_modern || is_discover) && !is_notification && parsed_msg !== nothing
             req_id = get(parsed_msg, "id", nothing)
             failure = nothing  # (code, message, data)
-            if !is_modern
+            if marker_mistyped
+                # The same answer the server gives on any transport (-32602), here
+                # with 400 and before session validation, session creation or
+                # queueing: a malformed request must not create or need a session
+                failure = (ErrorCodes.INVALID_PARAMS,
+                           "Invalid _meta field: $(META_PROTOCOL_VERSION) must be a string", nothing)
+            elseif !is_modern
                 # The headers claim a modern era (or the method is modern-only) but
                 # the body carries no modern _meta protocol version: the request IS
                 # modern, and its required field is missing -> -32602. (-32020 is

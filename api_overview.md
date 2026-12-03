@@ -936,7 +936,13 @@ register!(server, another_skill)
   replaced, not parsed (hosts compare the header with the listed frontmatter and
   refuse a mismatch; writing it removes that failure). No YAML dependency.
 - **From a folder:** every regular file is served; dotfiles, dot-directories and
-  symlinks are skipped. File names are percent-encoded in URIs.
+  symlinks are skipped. On POSIX the folder is read through open directory handles
+  (no link is followed, even one put there while the skill is built); on Windows,
+  by path. File names are percent-encoded in URIs.
+- **Skill URIs:** compared in one form (lowercase scheme and authority, normalized
+  escapes, dot segments resolved). While a skill is registered, a `skill` URI with
+  userinfo, a port, a query, a fragment or a malformed escape is neither registered
+  nor served.
 - **Limits:** more than 512 files or 16 MiB per skill is an `ArgumentError` (the
   extension's limits). Host-specific limits (SKILL.md over 1 MB, URI over 2048 bytes,
   frontmatter over 64 KiB, with more than 256 lists and maps or nested deeper than 64

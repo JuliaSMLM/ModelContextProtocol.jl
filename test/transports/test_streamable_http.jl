@@ -590,6 +590,105 @@
         Base.close(timer)
     end
 
+    @testset "A mistyped version marker is refused before any session effect" begin
+        port = 19090 + rand(1001:2000)
+        transport = HttpTransport(port = port, session_required = true)
+        echo_tool = MCPTool(name = "echo", description = "Echo", parameters = [
+                ToolParameter(name = "message", type = "string", description = "m", required = true)],
+            handler = args -> TextContent(text = args["message"]))
+        server = mcp_server(name = "marker-http", version = "1.0.0", tools = [echo_tool])
+        server.transport = transport
+        ModelContextProtocol.connect(transport)
+        server_task = @async start!(server)
+        sleep(2)
+
+        url = "http://127.0.0.1:$port/"
+        base = ["Content-Type" => "application/json",
+                "Accept" => "application/json, text/event-stream"]
+        post(hdrs, msg) = HTTP.post(url, hdrs, JSON3.write(msg); status_exception = false)
+        marked(version) = Dict(
+            "io.modelcontextprotocol/protocolVersion" => version,
+            "io.modelcontextprotocol/clientCapabilities" => Dict())
+        initialize(id, meta = nothing) = Dict(
+            "jsonrpc" => "2.0", "id" => id, "method" => "initialize",
+            "params" => merge(
+                Dict{String,Any}("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
+                                 "clientInfo" => Dict("name" => "l", "version" => "1")),
+                meta === nothing ? Dict{String,Any}() : Dict{String,Any}("_meta" => meta)))
+
+        # An initialize whose marker is not a string: refused with the request's
+        # id, and no session is created for it
+        for (id, version) in ((1, nothing), (2, 20260728), (3, Dict("v" => "2026-07-28")))
+            r = post(base, initialize(id, marked(version)))
+            @test r.status == 400
+            body = JSON3.read(String(r.body))
+            @test body["error"]["code"] == -32602 && body["id"] == id
+            @test occursin("must be a string", body["error"]["message"])
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+            @test transport.session_id === nothing
+        end
+
+        # A well-formed legacy initialize still creates the session
+        init = post(vcat(base, ["MCP-Protocol-Version" => "2025-11-25"]), initialize(4))
+        @test init.status == 200
+        session = HTTP.header(init, "Mcp-Session-Id", "")
+        @test !isempty(session)
+        @test server.legacy_state !== nothing && !server.legacy_state.initialized
+
+        # A notification with such a marker is acknowledged and dropped, without
+        # the legacy headers: it does not complete the legacy handshake
+        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
+            "jsonrpc" => "2.0", "method" => "notifications/initialized",
+            "params" => Dict("_meta" => marked(nothing))))
+        @test r.status == 202
+        @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        sleep(0.5)
+        @test !server.legacy_state.initialized
+        # ...and the ordinary one does
+        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
+            "jsonrpc" => "2.0", "method" => "notifications/initialized"))
+        @test r.status == 202
+        timer = Timer(5)
+        while !server.legacy_state.initialized && isopen(timer)
+            sleep(0.05)
+        end
+        Base.close(timer)
+        @test server.legacy_state.initialized
+
+        # A request with such a marker gets the same answer with a session, without
+        # one, and with a wrong one: the session is not looked at
+        tools_list(id, meta) = Dict("jsonrpc" => "2.0", "id" => id, "method" => "tools/list",
+                                    "params" => Dict("_meta" => meta))
+        for (id, hdrs) in ((5, base), (6, vcat(base, ["Mcp-Session-Id" => session])),
+                           (7, vcat(base, ["Mcp-Session-Id" => "not-the-session"])))
+            r = post(hdrs, tools_list(id, marked(7)))
+            @test r.status == 400
+            body = JSON3.read(String(r.body))
+            @test body["error"]["code"] == -32602 && body["id"] == id
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        end
+
+        # Nothing changed for requests that are well formed in either era
+        r = post(vcat(base, ["Mcp-Session-Id" => session]),
+                 Dict("jsonrpc" => "2.0", "id" => 8, "method" => "tools/list", "params" => Dict()))
+        @test r.status == 200 && !haskey(JSON3.read(String(r.body))["result"], "resultType")
+        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
+            "jsonrpc" => "2.0", "id" => 9, "method" => "tools/list",
+            "params" => Dict("_meta" => Dict("some.vendor/key" => 7))))
+        @test r.status == 200
+        r = post(vcat(base, ["MCP-Protocol-Version" => "2026-07-28", "Mcp-Method" => "tools/list"]),
+                 tools_list(10, marked("2026-07-28")))
+        @test r.status == 200 && JSON3.read(String(r.body))["result"]["resultType"] == "complete"
+
+        server.active = false
+        ModelContextProtocol.close(transport)
+        timer = Timer(2)
+        while !istaskdone(server_task) && isopen(timer)
+            sleep(0.1)
+        end
+        Base.close(timer)
+    end
+
     @testset "subscriptions/listen over live HTTP" begin
         port = 20090 + rand(1:1000)
         # Fast keepalives so idle-disconnect detection is observable in test time

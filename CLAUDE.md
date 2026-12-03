@@ -553,9 +553,13 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
   under a skill's root URI is reserved for its snapshot, with URIs compared in the
   form `skill_uri_key` writes (scheme and authority lowercased, percent-escapes and
   dot segments resolved). The `resources` capability a skill needs is derived from
-  the catalog by `server_capabilities(server)`: read capabilities through it, never
-  from `server.config.capabilities` directly, and never replace `server.config` at
-  registration. Frontmatter keys `<<` and `__proto__` are refused. Tests read the
+  the catalog by `server_capabilities(server)`: anything that asks about the
+  resources capability reads through it (Tasks and Logging readers may read
+  `server.config.capabilities`, which registration never replaces). In the `skill`
+  scheme a URI with no comparison form (userinfo, a port, a query, a fragment, a
+  malformed escape) is neither registered nor served while a skill is registered.
+  A skill folder is read through open directory handles on POSIX (`openat`, no
+  symbolic links followed). Frontmatter keys `<<` and `__proto__` are refused. Tests read the
   generated header with YAML.jl (a test-only dependency).
   Conformance `sep-2640-skills-*` pass 32/32, 6/6, 7/7. Claude Code reads skills only
   on a 2026-07-28 connection, and a stdio server slow to answer the first probe is

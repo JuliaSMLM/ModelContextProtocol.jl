@@ -24,8 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `resources` capability. Everything under a skill's URI belongs to its snapshot,
   in any equivalent spelling of that URI (an uppercase authority, a percent-escaped
   letter, `.` and `..` segments): nested skills, and resources or templates
-  registered there, are refused. The conformance suite's three Skills scenarios run
-  in CI.
+  registered there, are refused. While a skill is registered, a `skill` URI that
+  has no such comparable form (userinfo, a port, a query, a fragment, a malformed
+  escape) is neither registered nor served. On POSIX systems a skill folder is read
+  through open directory handles without following links, so a folder changed
+  during the read cannot lead it outside. The conformance suite's three Skills
+  scenarios run in CI.
 - **URL-mode elicitation**: `elicit_url_request(message, url)` builds an
   `elicitation/create` input request with `mode: "url"`, for interactions that must
   not pass through the client (credentials, payments, third-party authorization).
@@ -67,7 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request whose `_meta` carries `io.modelcontextprotocol/protocolVersion` with a
   value that is not a string (a number, `null`) gets `-32602`. Before, such a value
   was read as "no version", so the request was handed to a legacy session and
-  answered under the earlier revision's rules.
+  answered under the earlier revision's rules. Over HTTP the answer is a 400 given
+  before any session is checked or created, and a notification with such a marker
+  is acknowledged and dropped.
 - A form request's `requestedSchema` must be an object schema: `"type" => "object"`,
   and `properties`, when present, a dictionary. The spec requires it and clients
   reject anything else; `elicit_request` now throws `ArgumentError` for a schema

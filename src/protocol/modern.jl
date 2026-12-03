@@ -198,11 +198,12 @@ shared caches and do not match the modern ServerCapabilities shape.
 - `HandlerResult`: The discovery result
 """
 function handle_discover(ctx::RequestContext)::HandlerResult
-    # Skills first, capabilities second: the catalog only grows, and the
-    # resources capability follows from it, so skills seen here imply resources below
-    skills_on = skills_enabled(ctx.server)
+    # One catalog for both answers: whether the Skills extension is advertised,
+    # and the resources capability that follows from it
+    catalog = skill_catalog(ctx.server)
+    skills_on = !isempty(catalog.skills)
     caps = LittleDict{String,Any}()
-    for c in server_capabilities(ctx.server)
+    for c in server_capabilities(ctx.server, catalog)
         if c isa ToolCapability
             d = LittleDict{String,Any}()
             c.list_changed && (d["listChanged"] = true)

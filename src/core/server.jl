@@ -48,9 +48,8 @@ function register!(server::Server, resource::Resource)
         # Everything under a registered skill's root is that skill's snapshot: a
         # resource there would be readable without being in the skill's manifest
         if hasproperty(resource, :uri)
-            owner = skill_root_containing(skill_catalog(server), string(resource.uri))
-            owner === nothing || throw(ArgumentError(
-                "the URI $(resource.uri) lies inside the registered skill $(owner.uri); only the skill's own files are served there"))
+            conflict = skill_space_conflict(skill_catalog(server).skills, string(resource.uri))
+            conflict === nothing || throw(ArgumentError(conflict))
         end
         push!(server.resources, resource)
     end
@@ -64,10 +63,8 @@ end
 
 function register!(server::Server, template::ResourceTemplate)
     lock(server.skills_lock) do
-        for skill in skill_catalog(server).skills
-            template_inside_skill_root(template.uri_template, skill.root) && throw(ArgumentError(
-                "the template $(template.uri_template) lies inside the registered skill $(skill.uri); only the skill's own files are served there"))
-        end
+        conflict = skill_space_conflict(skill_catalog(server).skills, template.uri_template; template = true)
+        conflict === nothing || throw(ArgumentError(conflict))
         push!(server.resource_templates, template)
     end
     server
@@ -100,13 +97,16 @@ function register!(server::Server, skill::MCPSkill)
         end
         # The skill's root must be free: a resource or template already serving a
         # URI inside it would be readable there without being in the manifest
+        # ...and comparable: a `skill` URI that has no comparison form cannot be
+        # shown to lie outside the skill, so the skill is not served beside it
         for resource in server.resources
-            hasproperty(resource, :uri) && uri_inside_skill_root(owned.root, string(resource.uri)) && throw(ArgumentError(
-                "the registered resource $(resource.uri) lies inside skill $(owned.uri); only the skill's own files are served there"))
+            hasproperty(resource, :uri) || continue
+            conflict = skill_space_conflict((owned,), string(resource.uri))
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
         end
         for template in server.resource_templates
-            template_inside_skill_root(template.uri_template, owned.root) && throw(ArgumentError(
-                "the registered template $(template.uri_template) lies inside skill $(owned.uri); only the skill's own files are served there"))
+            conflict = skill_space_conflict((owned,), template.uri_template; template = true)
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
         end
         files = copy(catalog.files)
         for f in owned.files

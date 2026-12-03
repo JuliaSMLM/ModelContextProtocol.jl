@@ -125,7 +125,9 @@ directory's `SKILL.md` is replaced, not parsed: pass its fields by keyword.
 - `description::String`: What the skill does and when to use it, at most 1024
   characters (hosts show this to the model to decide when to load the skill)
 - `path`: Directory containing `SKILL.md`. Every regular file under it is served;
-  dotfiles, dot-directories and symbolic links are skipped
+  dotfiles, dot-directories and symbolic links are skipped. On POSIX systems the
+  directory is read through open handles without following links; on Windows,
+  by path, so build from a directory only you can write to
 - `name`: The skill name: 1-64 lowercase ASCII letters, digits and single hyphens.
   Defaults to the directory name when `path` is given; required with `body`
 - `body`: The instructions (the `SKILL.md` content after the header), for a skill
@@ -227,6 +229,7 @@ function MCPSkill(; description::AbstractString,
         isfile(skill_md) || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
         name === nothing && (name = basename(dir))
         raw_files, directories = read_skill_directory(dir)
+        haskey(raw_files, "SKILL.md") || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
         skill_body = strip_frontmatter_header(raw_files["SKILL.md"])
     else
         name === nothing && throw(ArgumentError("MCPSkill built from `body` needs a `name`"))
@@ -291,12 +294,17 @@ function MCPSkill(; description::AbstractString,
     end
 
     fm = skill_frontmatter(name, String(description), frontmatter)
-    # The header holds every frontmatter string at least once: a frontmatter that
-    # cannot fit is refused before a header of that size is written
-    frontmatter_text_bytes(fm) + sizeof(skill_body) > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
-        "skill '$name': the frontmatter and SKILL.md total more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
+    served_body = lstrip(skill_body, ['\r', '\n'])
+    # The header holds every frontmatter string at least once, so this is a lower
+    # bound on what the skill will total (the body as it will be served, the
+    # other files, the frontmatter's text): a skill that cannot fit is refused
+    # before a header of that size is written, and no skill that fits is refused
+    least = frontmatter_text_bytes(fm) + sizeof(served_body) +
+            sum(sizeof(content) for (rel, content) in raw_files if rel != "SKILL.md"; init = 0)
+    least > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
+        "skill '$name': the frontmatter and files total more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
     header = skill_frontmatter_header(fm)
-    raw_files["SKILL.md"] = header * lstrip(skill_body, ['\r', '\n'])
+    raw_files["SKILL.md"] = header * served_body
 
     length(raw_files) > SKILL_MAX_RESOURCES && throw(ArgumentError(
         "skill '$name' has $(length(raw_files)) files; the extension's limit is $SKILL_MAX_RESOURCES per skill"))
@@ -390,39 +398,66 @@ end
 SkillCatalog() = SkillCatalog(MCPSkill[], Dict{String,SkillFile}(), 0)
 
 """
-    skill_uri_key(uri::AbstractString) -> String
+    skill_scheme(uri::AbstractString) -> Bool
 
-The form in which a URI is compared with skill URIs. Two spellings of one URI
-compare equal here: for a `skill://` URI the scheme and authority are lowercased,
-percent-escapes of letters, digits, `-`, `.` and `_` are decoded and the rest
-written with uppercase hex digits, and `.` and `..` path segments are resolved
-(RFC 3986, section 6.2.2). Any other URI is returned unchanged.
-
-The form is the one this package writes: a skill's URI and its files' URIs are
-their own keys. That is why `~`, the one unreserved character the package's URIs
-escape, is written `%7E` here, where RFC 3986 would decode it; `~` and `%7E`
-compare equal either way.
+Whether a URI (or URI template) is in the `skill` scheme, however the scheme is
+capitalized.
 
 # Arguments
-- `uri::AbstractString`: A URI as registered or as requested
+- `uri::AbstractString`: A URI or URI template
 
 # Returns
-- `String`: The comparison form
+- `Bool`: true for `skill:...`
 """
-function skill_uri_key(uri::AbstractString)::String
+skill_scheme(uri::AbstractString)::Bool = occursin(r"\Askill:"i, uri)
+
+"""
+    skill_uri_key(uri::AbstractString; template::Bool=false) -> Union{String,Nothing}
+
+The one form in which a `skill` URI is compared with skill URIs, or `nothing` when
+the URI has no such form.
+
+The form is the one this package writes: `skill://`, an authority of lowercase
+letters, digits, `.`, `_` and `-`, and a path whose segments hold letters, digits,
+`-`, `.`, `_`, the characters ``!\$&'()*+,;=:@`` and percent-escapes with uppercase
+hex digits. A URI is brought to it by the steps under which RFC 3986 (section
+6.2.2) calls two URIs equivalent: the scheme and authority are lowercased,
+percent-escapes of letters, digits, `-`, `.` and `_` are decoded, the hex digits
+of the other escapes are uppercased, and `.` and `..` segments are resolved. (`~`
+is written `%7E`, as the package's own URIs write it.) A skill's URI and its
+files' URIs are their own keys.
+
+Everything else has no key: userinfo, a port (an empty one too), an empty or
+missing authority, a query, a fragment, a malformed escape, a character outside
+the lists above. Such a URI is not interpreted further. A server that has a skill
+registered neither registers nor serves it, so the question of what it might be
+equivalent to does not arise.
+
+# Arguments
+- `uri::AbstractString`: A URI in the `skill` scheme
+- `template::Bool`: Whether `uri` is an RFC 6570 level-1 template, whose `{name}`
+  placeholders are kept as they are
+
+# Returns
+- The comparison form, or `nothing`
+"""
+function skill_uri_key(uri::AbstractString; template::Bool=false)::Union{String,Nothing}
     text = String(uri)
-    m = match(r"^([A-Za-z][A-Za-z0-9+.\-]*)://", text)
-    (m === nothing || lowercase(m.captures[1]) != "skill") && return text
-    rest = text[(1 + ncodeunits(m.match)):end]
-    cut = findfirst(in(('?', '#')), rest)
-    hier = cut === nothing ? rest : rest[1:prevind(rest, cut)]
-    tail = cut === nothing ? "" : rest[cut:end]
-    slash = findfirst('/', hier)
-    authority = slash === nothing ? hier : hier[1:prevind(hier, slash)]
-    path = slash === nothing ? "" : hier[slash:end]
-    "skill://" * normalize_percent_escapes(authority, true) *
-        resolve_dot_segments(normalize_percent_escapes(path, false)) * tail
+    opening = match(r"\Askill://"i, text)
+    opening === nothing && return nothing
+    rest = SubString(text, 1 + ncodeunits(opening.match))
+    slash = findfirst('/', rest)
+    authority = canonical_uri_part(slash === nothing ? rest : SubString(rest, 1, prevind(rest, slash)),
+                                   true, template)
+    (authority === nothing || isempty(authority)) && return nothing
+    path = canonical_uri_part(slash === nothing ? SubString("") : SubString(rest, slash), false, template)
+    path === nothing && return nothing
+    "skill://" * authority * resolve_dot_segments(path)
 end
+
+# Characters a path segment may hold as they are, beside the plain ones: RFC 3986's
+# sub-delimiters, `:` and `@`. Each is a different character from its escape
+const URI_SEGMENT_PUNCTUATION = Tuple(codeunits("!\$&'()*+,;=:@"))
 
 # The characters this package's URIs leave unescaped: letters, digits, `-`, `.`
 # and `_` (RFC 3986's unreserved set without `~`)
@@ -430,37 +465,70 @@ uri_written_plain(b::UInt8)::Bool =
     (0x61 <= b <= 0x7a) || (0x41 <= b <= 0x5a) || (0x30 <= b <= 0x39) ||
     b == 0x2d || b == 0x2e || b == 0x5f
 
-# Decode percent-escapes of the characters written plain, write the other escapes
-# with uppercase hex digits and `~` as `%7E`; with `fold`, also lowercase ASCII
-# letters (the authority)
-function normalize_percent_escapes(part::AbstractString, fold::Bool)::String
+# One part of a `skill` URI (its authority, or its path) in the comparison form,
+# or `nothing` when it holds anything that form does not have. Scanned byte by
+# byte, so the time is linear in the URI's length
+function canonical_uri_part(part::AbstractString, authority::Bool, template::Bool)::Union{String,Nothing}
     bytes = codeunits(part)
     n = length(bytes)
     out = UInt8[]
     sizehint!(out, n)
     hex(b) = (0x30 <= b <= 0x39) ? b - 0x30 : (0x41 <= b <= 0x46) ? b - 0x37 :
              (0x61 <= b <= 0x66) ? b - 0x57 : 0xff
-    lower(b) = (fold && 0x41 <= b <= 0x5a) ? b + 0x20 : b
+    digit(v) = v < 0x0a ? 0x30 + v : 0x37 + v
+    lower(b) = (authority && 0x41 <= b <= 0x5a) ? b + 0x20 : b
     i = 1
     while i <= n
         b = bytes[i]
-        if b == 0x25 && i + 2 <= n && hex(bytes[i + 1]) != 0xff && hex(bytes[i + 2]) != 0xff
-            value = (hex(bytes[i + 1]) << 4) | hex(bytes[i + 2])
+        if b == 0x25                                    # a percent-escape
+            i + 2 <= n || return nothing
+            high, low = hex(bytes[i + 1]), hex(bytes[i + 2])
+            (high == 0xff || low == 0xff) && return nothing
+            value = (high << 4) | low
             if uri_written_plain(value)
                 push!(out, lower(value))
+            elseif authority
+                return nothing
             else
-                push!(out, 0x25, UInt8(uppercase(Char(bytes[i + 1]))), UInt8(uppercase(Char(bytes[i + 2]))))
+                push!(out, 0x25, digit(high), digit(low))
             end
             i += 3
-        elseif b == 0x7e
-            push!(out, 0x25, 0x37, 0x45)
-            i += 1
-        else
+        elseif uri_written_plain(b)
             push!(out, lower(b))
             i += 1
+        elseif authority
+            # A placeholder may stand for the authority in a template
+            (template && b == 0x7b) || return nothing
+            stop = placeholder_end(bytes, i)
+            stop == 0 && return nothing
+            append!(out, @view bytes[i:stop])
+            i = stop + 1
+        elseif b == 0x7e                                # `~`, written as its escape
+            push!(out, 0x25, 0x37, 0x45)
+            i += 1
+        elseif b == 0x2f || b in URI_SEGMENT_PUNCTUATION
+            push!(out, b)
+            i += 1
+        elseif template && b == 0x7b
+            stop = placeholder_end(bytes, i)
+            stop == 0 && return nothing
+            append!(out, @view bytes[i:stop])
+            i = stop + 1
+        else
+            return nothing
         end
     end
     String(out)
+end
+
+# The index of the `}` that closes a `{name}` placeholder opening at byte `i`
+# (names are letters, digits and `_`, as the template matcher reads them), or 0
+function placeholder_end(bytes::AbstractVector{UInt8}, i::Int)::Int
+    j = i + 1
+    while j <= length(bytes) && (uri_written_plain(bytes[j]) && bytes[j] != 0x2d && bytes[j] != 0x2e)
+        j += 1
+    end
+    (j <= length(bytes) && bytes[j] == 0x7d && j > i + 1) ? j : 0
 end
 
 # RFC 3986 section 5.2.4, for a path that is empty or starts with `/`
@@ -483,56 +551,35 @@ function resolve_dot_segments(path::String)::String
 end
 
 """
-    uri_inside_skill_root(root::String, uri::AbstractString) -> Bool
+    skill_root_containing(catalog::SkillCatalog, key::AbstractString) -> Union{Nothing,MCPSkill}
 
-Whether `uri`, in any of its equivalent spellings and whatever query or fragment
-it carries, is a skill's root or lies under it.
-
-# Arguments
-- `root::String`: A skill's root URI
-- `uri::AbstractString`: A resource URI
-
-# Returns
-- `Bool`: true when the URI belongs to the skill's part of the URI space
-"""
-function uri_inside_skill_root(root::String, uri::AbstractString)::Bool
-    key = skill_uri_key(uri)
-    cut = findfirst(in(('?', '#')), key)
-    location = cut === nothing ? key : key[1:prevind(key, cut)]
-    location == root || startswith(location, root * "/")
-end
-
-"""
-    skill_root_containing(catalog::SkillCatalog, uri::AbstractString) -> Union{Nothing,MCPSkill}
-
-The registered skill whose root is `uri` or contains it, if any. Everything under a
+The registered skill whose root is `key` or contains it, if any. Everything under a
 skill's root belongs to that skill's snapshot: nothing else may be served there.
-URIs are compared as `skill_uri_key` writes them, so another spelling of a URI
-inside a skill is inside it too.
+`key` is a URI in the comparison form (`skill_uri_key`).
 
 # Arguments
 - `catalog::SkillCatalog`: The published catalog
-- `uri::AbstractString`: A resource URI
+- `key::AbstractString`: A `skill` URI in the comparison form
 
 # Returns
 - The skill, or `nothing`
 """
-function skill_root_containing(catalog::SkillCatalog, uri::AbstractString)
+function skill_root_containing(catalog::SkillCatalog, key::AbstractString)
     for skill in catalog.skills
-        uri_inside_skill_root(skill.root, uri) && return skill
+        (key == skill.root || startswith(key, skill.root * "/")) && return skill
     end
     nothing
 end
 
 """
-    template_inside_skill_root(template::AbstractString, root::String) -> Bool
+    template_inside_skill_root(template_key::AbstractString, root::String) -> Bool
 
 Whether a URI template's own text places it at a skill's root or under it: the
 template has at least as many `/`-separated segments as the root, and each of its
-leading segments is literal text equal to the root's segment in that place
-(compared as `skill_uri_key` compares URIs). `skill://dept/reports/{file}` is
-inside `skill://dept/reports`. `skill://dept/reports{year}/index` is not: a
-variable stands for one or more characters, so `reports{year}` is never `reports`.
+leading segments is literal text equal to the root's segment in that place.
+`skill://dept/reports/{file}` is inside `skill://dept/reports`.
+`skill://dept/reports{year}/index` is not: a variable stands for one or more
+characters, so `reports{year}` is never `reports`.
 
 A template that could match into a skill only through a variable
 (`skill://{team}/reports/x`) is not inside by this test and may be registered. It
@@ -540,23 +587,50 @@ cannot answer for a URI inside a skill either way: `resources/read` serves
 everything under a skill's root from the skill's snapshot alone.
 
 # Arguments
-- `template::AbstractString`: An RFC 6570 level-1 URI template
+- `template_key::AbstractString`: A template in the comparison form
+  (`skill_uri_key(template; template=true)`)
 - `root::String`: A skill's root URI
 
 # Returns
 - `Bool`: true when every URI the template matches belongs to the skill
 """
-function template_inside_skill_root(template::AbstractString, root::String)::Bool
-    theirs = split(template, '/')
+function template_inside_skill_root(template_key::AbstractString, root::String)::Bool
+    theirs = split(template_key, '/')
     ours = split(root, '/')
     length(theirs) >= length(ours) || return false
-    for (i, (segment, target)) in enumerate(zip(theirs, ours))
-        occursin('{', segment) && return false
-        # Segments 1 to 3 are the scheme, the empty text between the two slashes
-        # and the authority: those compare without regard to case
-        normalize_percent_escapes(segment, i <= 3) == target || return false
+    all(pair -> pair[1] == pair[2], zip(theirs, ours))
+end
+
+"""
+    skill_space_conflict(skills, uri::AbstractString; template::Bool=false) -> Union{Nothing,String}
+
+Why a resource URI (or resource template) cannot be served beside the given
+skills, as the text of an error, or `nothing` when it can. Only the `skill`
+scheme is concerned. There a URI is refused when it lies inside one of the
+skills, and also when it has no comparison form (`skill_uri_key`): what cannot be
+compared with a skill's URIs cannot be shown to lie outside them.
+
+# Arguments
+- `skills`: The skills to compare with
+- `uri::AbstractString`: The resource's URI, or the template
+- `template::Bool`: Whether `uri` is a template
+
+# Returns
+- The reason, or `nothing`
+"""
+function skill_space_conflict(skills, uri::AbstractString; template::Bool=false)::Union{Nothing,String}
+    (isempty(skills) || !skill_scheme(uri)) && return nothing
+    what = template ? "template" : "URI"
+    key = skill_uri_key(uri; template)
+    key === nothing && return "the $what $uri is in the skill scheme but not in the form skill URIs have " *
+        "(skill://, a lowercase authority, a path; no userinfo, port, query or fragment), so it cannot be " *
+        "compared with the registered skills; a server that serves skills does not serve it"
+    for skill in skills
+        inside = template ? template_inside_skill_root(key, skill.root) :
+                 (key == skill.root || startswith(key, skill.root * "/"))
+        inside && return "the $what $uri lies inside the skill $(skill.uri); only the skill's own files are served there"
     end
-    true
+    nothing
 end
 
 """
@@ -565,10 +639,16 @@ end
 Read every regular file under a skill directory, keyed by its `/`-separated path
 relative to `dir`, and collect every directory inside it (empty ones included).
 Dotfiles, dot-directories and symbolic links are skipped, so editor and
-version-control files are not published.
+version-control files are not published; so is anything that is neither a regular
+file nor a directory.
 
-The extension's limits are applied while walking, from file sizes, before any
-content is read: a folder chosen by mistake fails fast instead of being loaded.
+The extension's limits are applied as the walk goes, from each file's measured
+size before that file is read: a folder chosen by mistake fails at its 513th file
+or once 16 MiB is passed, instead of being loaded.
+
+On POSIX systems the walk cannot be led outside `dir` by someone changing the
+folder while it is read (`read_skill_directory_pinned`). Elsewhere files are
+opened by path and compared with what the walk saw (`scan_skill_directory`).
 
 # Arguments
 - `dir::String`: The skill directory
@@ -577,12 +657,108 @@ content is read: a folder chosen by mistake fails fast instead of being loaded.
 - The files (relative path => bytes, as a string) and the relative directory paths
 """
 function read_skill_directory(dir::String)::Tuple{Dict{String,String},Set{String}}
+    SKILL_PINNED_WALK && return read_skill_directory_pinned(dir)
     entries, directories = scan_skill_directory(dir)
     found = Dict{String,String}()
     for entry in entries
         found[entry.rel] = read_scanned_skill_file(dir, entry)
     end
     found, directories
+end
+
+# Whether files can be opened relative to an open directory, without following a
+# symbolic link and without waiting on a pipe (POSIX `openat` and its flags)
+const SKILL_PINNED_WALK = Sys.isunix() && all(
+    flag -> isdefined(Base.Filesystem, flag),
+    (:JL_O_NOFOLLOW, :JL_O_DIRECTORY, :JL_O_NONBLOCK, :JL_O_CLOEXEC))
+
+"""
+    read_skill_directory_pinned(dir::String) -> Tuple{Dict{String,String},Set{String}}
+
+Read a skill directory through open directory handles. `dir` is opened once, and
+everything below it is opened relative to the handle of the directory it is in,
+never by a path from the top and never through a symbolic link. Each entry is
+opened first and examined afterwards on the open handle, and a regular file is
+read from that same handle. So there is no moment between a check and a read at
+which a file, or a folder above it, can be replaced by a link that leads outside
+`dir`; and a pipe or a device is recognized without being read from.
+
+# Arguments
+- `dir::String`: The skill directory
+
+# Returns
+- The files (relative path => bytes, as a string) and the relative directory paths
+"""
+function read_skill_directory_pinned(dir::String)::Tuple{Dict{String,String},Set{String}}
+    flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_DIRECTORY | Base.Filesystem.JL_O_CLOEXEC
+    root = ccall(:open, Cint, (Cstring, Cint), dir, flags)
+    root < 0 && throw(ArgumentError(
+        "skill directory $dir could not be opened: $(Libc.strerror(Libc.errno()))"))
+    handle = Base.Filesystem.File(RawFD(root))
+    found = Dict{String,String}()
+    directories = Set{String}()
+    try
+        walk_pinned_skill_directory!(found, directories, Ref(0), dir, handle, dir, "")
+    finally
+        Base.close(handle)  # this module has a `close` of its own for transports
+    end
+    found, directories
+end
+
+# One level of the pinned walk. `handle` is the open directory; `path` is only
+# used to list its names. A name that is listed but is not in the open directory
+# (the path was pointed elsewhere meanwhile) fails to open and ends the read
+function walk_pinned_skill_directory!(found::Dict{String,String}, directories::Set{String},
+                                      total::Base.RefValue{Int}, dir::String,
+                                      handle::Base.Filesystem.File, path::String, rel::String)
+    flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_NOFOLLOW |
+            Base.Filesystem.JL_O_NONBLOCK | Base.Filesystem.JL_O_CLOEXEC
+    names = try
+        readdir(path)
+    catch e
+        e isa Base.IOError || rethrow()
+        # The path stopped naming a folder while the folder was being read
+        throw(ArgumentError(
+            "skill directory $dir: $(isempty(rel) ? "the folder" : repr(rel)) changed while the skill was being read"))
+    end
+    for name in names
+        startswith(name, ".") && continue
+        child_rel = isempty(rel) ? name : rel * "/" * name
+        descriptor = ccall(:openat, Cint, (RawFD, Cstring, Cint), handle.handle, name, flags)
+        if descriptor < 0
+            code = Libc.errno()
+            # A symbolic link is not followed and not published (ELOOP; EMLINK on
+            # some systems). Anything else means the folder changed under the read
+            code in (Libc.ELOOP, Libc.EMLINK) && continue
+            throw(ArgumentError(
+                "skill directory $dir: $(repr(child_rel)) changed while the skill was being read ($(Libc.strerror(code)))"))
+        end
+        child = Base.Filesystem.File(RawFD(descriptor))
+        try
+            seen = stat(child)
+            if isdir(seen)
+                push!(directories, child_rel)
+                walk_pinned_skill_directory!(found, directories, total, dir, child,
+                                             joinpath(path, name), child_rel)
+            elseif isfile(seen)
+                length(found) >= SKILL_MAX_RESOURCES && throw(ArgumentError(
+                    "skill directory $dir has more than $SKILL_MAX_RESOURCES files, the extension's limit per skill"))
+                measured = filesize(seen)
+                total[] += measured
+                total[] > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
+                    "skill directory $dir holds more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
+                # One byte more than was measured: a file still growing is seen
+                # (and refused) without reading more of it
+                content = read(child, measured + 1)
+                length(content) > measured && throw(ArgumentError(
+                    "skill directory $dir: $(repr(child_rel)) changed while the skill was being read"))
+                found[child_rel] = String(content)
+            end
+        finally
+            Base.close(child)
+        end
+    end
+    nothing
 end
 
 # One regular file seen while walking a skill directory: its path relative to the
@@ -598,7 +774,8 @@ end
 
 Walk a skill directory without reading any content: collect the regular files to
 publish, with what `lstat` reported for each, and every directory inside it. The
-extension's limits are applied here, from the measured sizes.
+extension's limits are applied here, from the measured sizes. Used where files
+cannot be opened relative to an open directory (see `read_skill_directory`).
 
 # Arguments
 - `dir::String`: The skill directory

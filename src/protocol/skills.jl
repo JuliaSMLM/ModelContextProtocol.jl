@@ -122,7 +122,7 @@ URI.
 function handle_get_skill(ctx::RequestContext, params::GetSkillParams)::HandlerResult
     skills = skill_catalog(ctx.server).skills  # one snapshot: registration replaces the catalog
     key = skill_uri_key(params.uri)  # any spelling of the skill's URI names the skill
-    index = findfirst(s -> s.uri == key, skills)
+    index = key === nothing ? nothing : findfirst(s -> s.uri == key, skills)
     index === nothing && return skill_not_found("Skill not found", params.uri)
     HandlerResult(response=JSONRPCResponse(
         id=ctx.request_id,
@@ -149,9 +149,12 @@ the directory.
 function handle_read_resource_directory(ctx::RequestContext,
                                         params::ReadResourceDirectoryParams)::HandlerResult
     children = nothing
-    for skill in skill_catalog(ctx.server).skills
-        children = skill_directory_children(skill, skill_uri_key(params.uri))
-        children === nothing || break
+    key = skill_uri_key(params.uri)  # computed once; `nothing` names no directory
+    if key !== nothing
+        for skill in skill_catalog(ctx.server).skills
+            children = skill_directory_children(skill, key)
+            children === nothing || break
+        end
     end
     children === nothing && return skill_not_found("Not a directory resource", params.uri)
     bounds = page_bounds(params.cursor, length(children), SKILL_DIRECTORY_PAGE_SIZE)
@@ -164,24 +167,25 @@ function handle_read_resource_directory(ctx::RequestContext,
 end
 
 """
-    read_skill_file(catalog::SkillCatalog, uri::String) -> Union{Nothing,Vector{LittleDict{String,Any}}}
+    read_skill_file(catalog::SkillCatalog, key::String) -> Union{Nothing,Vector{LittleDict{String,Any}}}
 
 The `resources/read` contents for a skill file: exactly one entry, carrying the
 file's URI as the skill's manifest lists it and the file's bytes as `text` (valid
 UTF-8) or a base64 `blob`. These are the bytes its manifest digest and size
-describe. A request that spells the URI differently (an uppercase authority, a
-percent-escaped letter) reads the same file. `nothing` when no registered skill
-has a file at `uri`.
+describe. The caller passes the requested URI in the comparison form
+(`skill_uri_key`), so a request that spells the URI differently (an uppercase
+authority, a percent-escaped letter) reads the same file. `nothing` when no
+registered skill has a file there.
 
 # Arguments
 - `catalog::SkillCatalog`: The published catalog
-- `uri::String`: The requested resource URI
+- `key::String`: The requested resource URI, in the comparison form
 
 # Returns
 - The contents array, or `nothing`
 """
-function read_skill_file(catalog::SkillCatalog, uri::String)
-    file = get(catalog.files, skill_uri_key(uri), nothing)
+function read_skill_file(catalog::SkillCatalog, key::String)
+    file = get(catalog.files, key, nothing)
     file === nothing && return nothing
     entry = LittleDict{String,Any}("uri" => file.uri, "mimeType" => file.mime_type)
     if file.text

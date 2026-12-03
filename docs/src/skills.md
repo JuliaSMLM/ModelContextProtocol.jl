@@ -69,7 +69,14 @@ To pick up edited files, construct the `MCPSkill` again (in practice: restart th
 server).
 
 From a folder, every regular file is served. Dotfiles, dot-directories (such as
-`.git`) and symbolic links are skipped.
+`.git`) and symbolic links are skipped, and so is anything that is neither a file
+nor a folder (a pipe, a device).
+
+On Linux, macOS and other POSIX systems the folder is read through open directory
+handles, without following any link, so a folder that someone changes while the
+skill is being built cannot make the server publish a file from outside it. On
+Windows files are opened by path and compared with what the folder listing showed;
+there, build skills from a folder that only you can write to.
 
 ### The `SKILL.md` header
 
@@ -127,6 +134,13 @@ and a read of either spelling of a skill file returns that file. A template that
 could reach into a skill only through a variable (`skill://{team}/refunds/x`) can
 be registered, but it never answers for a URI inside a skill.
 
+While a skill is registered, the `skill` scheme is held to the form skill URIs
+have: `skill://`, a lowercase authority, a path. A URI in that scheme with
+userinfo, a port, a query, a fragment or a malformed percent-escape cannot be
+compared with a skill's URIs, so it is neither registered as a resource or
+template (an error, in either order) nor answered by a read. Other schemes, and a
+server without skills, are not affected.
+
 Only a skill's root and the folders inside it are directories:
 `resources/directory/read` on a prefix level (`skill://acme`, `skill://acme/billing`)
 is not served.
@@ -138,8 +152,9 @@ a key, and the skill would then fail the host's comparison of header and listing
 ### Limits
 
 The extension fixes two limits per skill, and the constructor enforces them: at most
-512 files and 16 MiB in total. From a folder they are checked from file sizes before
-anything is read, so pointing `path` at the wrong folder fails fast.
+512 files and 16 MiB in total. From a folder they are applied as it is read, from
+each file's size before that file is read, so pointing `path` at the wrong folder
+fails at its 513th file or once 16 MiB is passed instead of loading it.
 
 Some hosts apply further limits of their own. Where a skill would exceed one this
 package knows about, you get a warning rather than an error: a `SKILL.md` over

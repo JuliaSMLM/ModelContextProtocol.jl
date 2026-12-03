@@ -341,14 +341,14 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
         @debug "Version negotiation" client_requested=client_version negotiated=negotiated_version
     end
 
-    # Skills first, capabilities second: the catalog only grows, and the
-    # resources capability follows from it, so a server seen with skills here is
-    # seen with resources below
-    skills_on = skills_enabled(ctx.server)
+    # One catalog for both answers: whether the Skills extension is advertised,
+    # and the resources capability that follows from it
+    catalog = skill_catalog(ctx.server)
+    skills_on = !isempty(catalog.skills)
 
     # Get full capabilities including available tools and resources
     current_capabilities = capabilities_to_protocol(
-        server_capabilities(ctx.server),
+        server_capabilities(ctx.server, catalog),
         ctx.server
     )
 
@@ -947,27 +947,34 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
     end
 
     # A file of a registered skill: served byte-for-byte as its manifest
-    # describes, under exactly the requested URI. This comes before everything
-    # else, so nothing registered beside the skill can answer for its files
+    # describes, under the URI its manifest lists, for every spelling of that
+    # URI. This comes before everything else, so nothing registered beside the
+    # skill can answer for its files
     catalog = skill_catalog(ctx.server)
-    skill_contents = read_skill_file(catalog, params.uri)
-    skill_contents === nothing || return HandlerResult(
-        response = JSONRPCResponse(
-            id = ctx.request_id,
-            result = ReadResourceResult(contents = skill_contents)
+    if !isempty(catalog.skills) && skill_scheme(params.uri)
+        # The URI in the one form skill URIs are compared in, computed once
+        key = skill_uri_key(params.uri)
+        skill_contents = key === nothing ? nothing : read_skill_file(catalog, key)
+        skill_contents === nothing || return HandlerResult(
+            response = JSONRPCResponse(
+                id = ctx.request_id,
+                result = ReadResourceResult(contents = skill_contents)
+            )
         )
-    )
-    # Everything under a skill's root is that skill's snapshot: a URI there that
-    # is not one of its files does not exist, whatever resource or template might
-    # otherwise match it (a host would have to treat such a read as a failed
-    # verification, since the skill's manifest does not list it)
-    skill_root_containing(catalog, params.uri) === nothing || return HandlerResult(
-        error=ErrorInfo(
-            code=ErrorCodes.RESOURCE_NOT_FOUND,
-            message="Resource not found: $(params.uri)",
-            data=Dict{String,Any}("uri" => params.uri)
+        # Everything under a skill's root is that skill's snapshot: a URI there
+        # that is not one of its files does not exist, whatever resource or
+        # template might otherwise match it (a host would have to treat such a
+        # read as a failed verification, since the skill's manifest does not list
+        # it). A `skill` URI with no comparison form cannot be shown to lie
+        # outside every skill, so it is not served either
+        (key === nothing || skill_root_containing(catalog, key) !== nothing) && return HandlerResult(
+            error=ErrorInfo(
+                code=ErrorCodes.RESOURCE_NOT_FOUND,
+                message="Resource not found: $(params.uri)",
+                data=Dict{String,Any}("uri" => params.uri)
+            )
         )
-    )
+    end
 
     # Find the resource with matching URI
     resource = nothing

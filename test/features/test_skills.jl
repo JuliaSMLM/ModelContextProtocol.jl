@@ -705,7 +705,80 @@
         end
     end
 
-    @testset "a file swapped after the walk is not read" begin
+    @testset "a folder changed while it is read cannot lead the read outside it" begin
+        if Sys.isunix()
+            @test M.SKILL_PINNED_WALK
+            mktempdir() do base
+                dir = joinpath(base, "skill")
+                mkpath(joinpath(dir, "references"))
+                mkpath(joinpath(dir, "empty"))
+                write(joinpath(dir, "SKILL.md"), "body\n")
+                write(joinpath(dir, "references", "guide.md"), "guide")
+                write(joinpath(base, "outside.md"), "OUTER")
+                mkpath(joinpath(base, "elsewhere"))
+                write(joinpath(base, "elsewhere", "guide.md"), "OTHER")
+                write(joinpath(base, "elsewhere", "only-here.md"), "x")
+
+                found, directories = M.read_skill_directory(dir)
+                @test found == Dict("SKILL.md" => "body\n", "references/guide.md" => "guide")
+                @test directories == Set(["references", "empty"])
+
+                # Links are not followed and not published, whether they point at a
+                # file or at a folder; a pipe is recognized without being read
+                # (reading it would wait for a writer that never comes)
+                symlink(joinpath(base, "outside.md"), joinpath(dir, "linked.md"))
+                symlink(joinpath(base, "elsewhere"), joinpath(dir, "linked-folder"))
+                run(`mkfifo $(joinpath(dir, "pipe"))`)
+                reading = @async M.read_skill_directory(dir)
+                timer = Timer(10)
+                while !istaskdone(reading) && isopen(timer)
+                    sleep(0.02)
+                end
+                Base.close(timer)
+                @test istaskdone(reading)
+                if istaskdone(reading)
+                    found, directories = fetch(reading)
+                    @test sort(collect(keys(found))) == ["SKILL.md", "references/guide.md"]
+                    @test directories == Set(["references", "empty"])
+                end
+                rm(joinpath(dir, "pipe"))
+
+                # The moment the reviewers asked about, made to stand still: the
+                # folder `references` is open, and its path now leads to a folder
+                # outside the skill. Names are listed through the path; every file
+                # is opened through the open folder. A name that exists only
+                # outside ends the read, and a name that exists in both is read
+                # from inside
+                flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_DIRECTORY
+                descriptor = ccall(:open, Cint, (Cstring, Cint), joinpath(dir, "references"), flags)
+                pinned = Base.Filesystem.File(RawFD(descriptor))
+                try
+                    files = Dict{String,String}()
+                    @test_throws r"changed while the skill was being read" M.walk_pinned_skill_directory!(
+                        files, Set{String}(), Ref(0), dir, pinned, joinpath(base, "elsewhere"), "references")
+                    rm(joinpath(base, "elsewhere", "only-here.md"))
+                    files = Dict{String,String}()
+                    M.walk_pinned_skill_directory!(
+                        files, Set{String}(), Ref(0), dir, pinned, joinpath(base, "elsewhere"), "references")
+                    @test files == Dict("references/guide.md" => "guide")
+                finally
+                    close(pinned)
+                end
+
+                # The limits end the read where they are passed
+                many = joinpath(base, "many")
+                mkpath(many)
+                write(joinpath(many, "SKILL.md"), "b")
+                for i in 1:M.SKILL_MAX_RESOURCES
+                    write(joinpath(many, "f$i.md"), "")
+                end
+                @test_throws r"more than 512 files" M.read_skill_directory(many)
+            end
+        end
+
+        # Where files cannot be opened relative to an open folder, a file is read
+        # only if it is still the file the walk saw (these two functions run on
+        # every system, so they are tested on every system)
         if Sys.isunix()
             mktempdir() do base
                 dir = joinpath(base, "skill")
@@ -713,33 +786,16 @@
                 write(joinpath(dir, "SKILL.md"), "body\n")
                 write(joinpath(dir, "references", "guide.md"), "guide")
                 write(joinpath(base, "outside.md"), "OUTER")        # same size as the guide
-                mkpath(joinpath(base, "elsewhere"))
-                write(joinpath(base, "elsewhere", "guide.md"), "OTHER")
-
-                # Unchanged, every scanned file reads back as it is on disk
                 entries, directories = M.scan_skill_directory(dir)
                 @test sort([e.rel for e in entries]) == ["SKILL.md", "references/guide.md"]
                 @test directories == Set(["references"])
                 guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
                 @test M.read_scanned_skill_file(dir, guide) == "guide"
-
-                # The file replaced by a link to a file outside the folder
                 rm(guide.full)
                 symlink(joinpath(base, "outside.md"), guide.full)
                 @test_throws r"changed while the skill was being read" M.read_scanned_skill_file(dir, guide)
                 rm(guide.full)
                 write(guide.full, "guide")
-
-                # Its folder replaced by a link to a folder outside
-                entries, _ = M.scan_skill_directory(dir)
-                guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
-                mv(joinpath(dir, "references"), joinpath(base, "moved-away"))
-                symlink(joinpath(base, "elsewhere"), joinpath(dir, "references"))
-                @test_throws r"changed while the skill was being read" M.read_scanned_skill_file(dir, guide)
-
-                # A file that grew since the walk is refused as before
-                rm(joinpath(dir, "references"))
-                mv(joinpath(base, "moved-away"), joinpath(dir, "references"))
                 entries, _ = M.scan_skill_directory(dir)
                 guide = entries[findfirst(e -> e.rel == "references/guide.md", entries)]
                 open(io -> write(io, " and more"), guide.full, "a")
@@ -750,69 +806,116 @@
 
     @testset "one URI, however it is spelled" begin
         key = M.skill_uri_key
+        # Spellings RFC 3986 calls equivalent get one key
         @test key("SKILL://DEPT/reports/SKILL.md") == "skill://dept/reports/SKILL.md"
         @test key("skill://d%45pt/reports/SKILL%2Emd") == "skill://dept/reports/SKILL.md"
         @test key("skill://dept/x/../reports/./SKILL.md") == "skill://dept/reports/SKILL.md"
         @test key("skill://dept/reports/a%2fb") == "skill://dept/reports/a%2Fb"   # an escaped slash stays escaped
         @test key("skill://dept/reports/SKILL.MD") == "skill://dept/reports/SKILL.MD"  # the path keeps its case
-        @test key("skill://dept/reports?q=A/../b#F") == "skill://dept/reports?q=A/../b#F"
+        @test key("skill://dept/reports/a!b") == "skill://dept/reports/a!b"       # `!` is not its escape
+        @test key("skill://dept/reports/a%21b") == "skill://dept/reports/a%21b"
+        @test key("skill://dept/reports//x/") == "skill://dept/reports//x/"       # empty segments are kept
+        @test key("skill://dept") == "skill://dept"
         # `~` and its escape are one character; the key writes it as the package does
         @test key("skill://dept/reports/a~b") == key("skill://dept/reports/a%7eb") == "skill://dept/reports/a%7Eb"
-        @test key("file:///A/../b") == "file:///A/../b"                            # other schemes are left alone
-        @test key("skill:dept/reports") == "skill:dept/reports"
+        # Everything else in the scheme has no key, and is not interpreted further
+        for unreadable in ("skill://dept:/reports/SKILL.md", "skill://dept:80/reports", "skill://@dept/reports",
+                           "skill://Alice@dept/reports", "skill:///reports/SKILL.md", "skill:dept/reports",
+                           "skill:/dept/reports", "skill://dept/reports?x=1", "skill://dept/reports#top",
+                           "skill://dept/reports/%ZZ/../SKILL.md", "skill://dept/reports/%4", "skill://dept/reports/%",
+                           "skill://de%2Fpt/reports", "skill://[::1]/reports", "skill://dept/reports/café",
+                           "skill://dépt/reports", "skill://dept/re ports", "skill://dept/a\\b", "skill://dept/{x}",
+                           "skill://dept/reports\n", "skill://", "skill://~dept/x")
+            @test M.skill_scheme(unreadable)
+            @test key(unreadable) === nothing
+        end
+        @test !M.skill_scheme("file:///a/skill://dept") && !M.skill_scheme(" skill://dept/x")
+        @test M.skill_scheme("SKILL://dept/x") && M.skill_scheme("sKiLl:whatever")
+        # A long URI is handled in one pass
+        long = "skill://dept/" * ("a%41/"^200_000)
+        @test key(long) == "skill://dept/" * ("aA/"^200_000)
 
         # What the package serves is already in that form, odd file names included
         odd = MCPSkill(name = "reports", prefix = "dept.x_1", description = "d", body = "b",
-                       files = Dict("my file.md" => "1", "q?#%.md" => "2", "ünï/ç.txt" => "3", "a~b/-_.md" => "4"))
+                       files = Dict("my file.md" => "1", "q?#%.md" => "2", "ünï/ç.txt" => "3",
+                                    "a~b/-_.md" => "4", "a!b\$c&d'e(f)g*h+i,j;k=l:m@n.md" => "5",
+                                    "{x}/[y].md" => "6", "%ZZ" => "7"))
         @test key(odd.root) == odd.root
         @test all(f -> key(f.uri) == f.uri, odd.files)
+        odd_server = mcp_server(name = "odd", skills = odd)
+        odd_state = ServerState()
+        odd_read(uri) = JSON3.read(process_message(odd_server, odd_state, JSON3.write(Dict(
+            "jsonrpc" => "2.0", "id" => 1, "method" => "resources/read",
+            "params" => Dict("uri" => uri, "_meta" => skills_meta())))))
+        for f in odd.files
+            contents = odd_read(f.uri)["result"]["contents"]
+            @test contents[1]["uri"] == f.uri && contents[1]["text"] == f.content
+        end
+        # An escape that is not one is not resolved away with the segment before it
+        @test odd_read(odd.root * "/%ZZ/../SKILL.md")["error"]["code"] == -32602
+        @test odd_read(odd.root * "/%25ZZ")["result"]["contents"][1]["text"] == "7"
 
         skill = MCPSkill(name = "reports", prefix = "dept", description = "d", body = "b",
                          files = Dict("notes.md" => "n\n", "til~de/t~.md" => "tilde\n"))
-        spellings = ("skill://DEPT/reports/SKILL.md", "SKILL://dept/reports/SKILL.md",
-                     "skill://dept/reports/SKILL%2Emd", "skill://dept/other/../reports/SKILL.md",
-                     "skill://dept/reports/extra.txt", "skill://Dept/reports", "skill://dept/reports?x=1",
-                     "skill://dept/reports#top", "skill://DEPT/reports/sub/deeper.txt")
-        # A resource at any spelling of a URI inside the skill is refused, skill first...
+        inside = ("skill://DEPT/reports/SKILL.md", "SKILL://dept/reports/SKILL.md",
+                  "skill://dept/reports/SKILL%2Emd", "skill://dept/other/../reports/SKILL.md",
+                  "skill://dept/reports/extra.txt", "skill://Dept/reports",
+                  "skill://DEPT/reports/sub/deeper.txt", "skill://dept/reports/")
+        unreadable = ("skill://dept:/reports/SKILL.md", "skill://@dept/reports/SKILL.md",
+                      "skill://dept/reports?x=1", "skill://dept/reports#top",
+                      "skill://dept/reports/%ZZ/../SKILL.md", "skill://other:8080/far/away",
+                      "skill:reports")
+        # Beside a skill, a resource inside it is refused, and so is one in the
+        # skill scheme that cannot be compared with it: skill first...
         first_skill = mcp_server(name = "spell-a", skills = skill)
-        for uri in spellings
+        for uri in inside
             @test_throws r"lies inside" register!(first_skill, MCPResource(
                 uri = uri, name = "r", data_provider = () -> "different"))
         end
-        @test_throws r"lies inside" register!(first_skill, ResourceTemplate(
-            name = "t", uri_template = "skill://DEPT/re%70orts/{file}"))
-        # ...and resource first
-        for uri in spellings
-            taken = mcp_server(name = "spell-b", resources = MCPResource(
+        for uri in unreadable
+            @test_throws r"not in the form skill URIs have" register!(first_skill, MCPResource(
                 uri = uri, name = "r", data_provider = () -> "different"))
-            @test_throws r"lies inside" register!(taken, skill)
         end
-        templated = mcp_server(name = "spell-c")
-        register!(templated, ResourceTemplate(name = "t", uri_template = "skill://DEPT/reports/{file}"))
-        @test_throws r"lies inside" register!(templated, skill)
-        # Beside the skill is not inside it
+        # ...and resource first
+        for (uris, why) in ((inside, r"lies inside"), (unreadable, r"not in the form skill URIs have"))
+            for uri in uris
+                taken = mcp_server(name = "spell-b", resources = MCPResource(
+                    uri = uri, name = "r", data_provider = () -> "different"))
+                @test_throws why register!(taken, skill)
+            end
+        end
+        # A server without skills is not concerned with any of this
+        skill_less = mcp_server(name = "skill-less")
+        for uri in (inside..., unreadable...)
+            @test register!(skill_less, MCPResource(uri = uri, name = "r", data_provider = () -> "x")) === skill_less
+        end
+        # Beside the skill is not inside it, and other schemes are left alone
         for uri in ("skill://dept/reports-2/SKILL.md", "skill://dept/Reports/SKILL.md",
-                    "skill://dept/reports%2Fx", "skill://dept", "skill://other/reports/SKILL.md")
+                    "skill://dept/reports%2Fx", "skill://dept", "skill://other/reports/SKILL.md",
+                    "file:///dept/reports/SKILL.md", "https://dept:443/reports?x=1#top")
             @test register!(first_skill, MCPResource(uri = uri, name = "r", data_provider = () -> "x")) === first_skill
         end
 
-        # Every spelling of a skill file's URI reads that file's bytes, and a
-        # resource forced in beside the skill under another spelling never answers
-        push!(first_skill.resources, MCPResource(
-            uri = "skill://DEPT/reports/SKILL.md", name = "forced", data_provider = () -> "different"))
+        # Every spelling of a skill file's URI reads that file's bytes. Resources
+        # forced in beside the skill, under spellings a client might take for the
+        # skill's, never answer: neither for those spellings nor for the skill's
+        for uri in ("skill://DEPT/reports/SKILL.md", "skill://dept:/reports/SKILL.md", "skill://@dept/reports/SKILL.md")
+            push!(first_skill.resources, MCPResource(uri = uri, name = "forced", data_provider = () -> "different"))
+        end
         state = ServerState()
         call(method, params) = JSON3.read(process_message(first_skill, state, JSON3.write(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method,
             "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
-        for uri in spellings[1:4]
+        for uri in inside[1:4]
             contents = call("resources/read", Dict("uri" => uri))["result"]["contents"]
             @test length(contents) == 1
             @test contents[1]["uri"] == skill.uri && contents[1]["text"] == skill.files[1].content
             @test call("skills/get", Dict("uri" => uri))["result"]["skill"]["uri"] == skill.uri
         end
-        for uri in ("skill://DEPT/reports/extra.txt", "skill://dept/reports/sub/../missing.md",
-                    "skill://dept/reports/SKILL.md?x=1")
+        for uri in ("skill://DEPT/reports/extra.txt", "skill://dept/reports/sub/../missing.md", unreadable...)
             @test call("resources/read", Dict("uri" => uri))["error"]["code"] == -32602
+            @test call("skills/get", Dict("uri" => uri))["error"]["code"] == -32602
+            @test call("resources/directory/read", Dict("uri" => uri))["error"]["code"] == -32602
         end
         listed = call("resources/directory/read", Dict("uri" => "skill://DEPT/reports"))["result"]["resources"]
         @test sort([r["uri"] for r in listed]) ==
@@ -829,32 +932,57 @@
         end
     end
 
-    @testset "a template beside a skill is not taken for one inside it" begin
+    @testset "a template is placed by its own text, as a read would place it" begin
         skill = MCPSkill(name = "reports", prefix = "dept", description = "d", body = "b")
-        inside = M.template_inside_skill_root
-        @test inside("skill://dept/reports/{file}", skill.root)
-        @test inside("skill://dept/reports/a/{b}/c", skill.root)
-        @test inside("skill://dept/reports", skill.root)
-        @test !inside("skill://dept/reports{year}/index", skill.root)   # reports2026 is not reports
-        @test !inside("skill://dept/{name}", skill.root)
-        @test !inside("skill://{team}/reports/x", skill.root)
-        @test !inside("skill://dept/reports-old/{file}", skill.root)
-        @test !inside("skill://dept", skill.root)
+        conflict(template) = M.skill_space_conflict((skill,), template; template = true)
+        # Inside: the leading segments are the skill's, literally, once the
+        # template is written in the comparison form
+        for template in ("skill://dept/reports/{file}", "skill://dept/reports/a/{b}/c", "skill://dept/reports",
+                         "skill://DEPT/re%70orts/{file}", "skill://dept/x/../reports/{f}",
+                         "skill://dept/reports/./{f}")
+            @test occursin("lies inside", conflict(template))
+        end
+        # Beside it, or reaching it only through a variable: registered
+        for template in ("skill://dept/reports{year}/index",        # reports2026 is not reports
+                         "skill://dept/reports/../archive/{f}",     # resolves to skill://dept/archive/{f}
+                         "skill://dept/{name}", "skill://{team}/reports/x", "skill://dept/reports-old/{file}",
+                         "skill://dept", "file:///dept/reports/{f}", "{scheme}://dept/reports/x")
+            @test conflict(template) === nothing
+        end
+        # No comparison form: every URI it could match would be refused by a read
+        for template in ("skill://dept/reports?q={id}", "skill://dept/reports#{part}", "skill://dept:{port}/reports",
+                         "skill://dept/{bad name}", "skill://dept/{}", "skill://dept/%ZZ/{f}", "skill:{rest}")
+            @test occursin("not in the form skill URIs have", conflict(template))
+        end
         yearly(uri, vars) = "report for " * vars["year"]
-        # Registered in either order, and it serves what it matches
+        archived(uri, vars) = "archived " * vars["f"]
+        # Registered in either order, and each serves what it matches
         for skill_first in (true, false)
             server = mcp_server(name = "yearly")
             skill_first && register!(server, skill)
             @test register!(server, ResourceTemplate(name = "yearly",
                 uri_template = "skill://dept/reports{year}/index", data_provider = yearly)) === server
+            @test register!(server, ResourceTemplate(name = "archive",
+                uri_template = "skill://dept/archive/{f}", data_provider = archived)) === server
             skill_first || register!(server, skill)
             state = ServerState()
             call(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
                 "jsonrpc" => "2.0", "id" => 1, "method" => method,
                 "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
-            @test call("resources/read", Dict("uri" => "skill://dept/reports2026/index"))["result"]["contents"][1]["text"] ==
-                  "report for 2026"
-            @test call("resources/read", Dict("uri" => skill.uri))["result"]["contents"][1]["text"] == skill.files[1].content
+            text(uri) = call("resources/read", Dict("uri" => uri))["result"]["contents"][1]["text"]
+            @test text("skill://dept/reports2026/index") == "report for 2026"
+            @test text("skill://dept/archive/old") == "archived old"
+            @test text(skill.uri) == skill.files[1].content
+            # A template is never reached through a spelling that lands in the skill
+            @test call("resources/read", Dict("uri" => "skill://dept/archive/../reports/x"))["error"]["code"] == -32602
+        end
+        # In either order the refusals hold
+        for template in ("skill://dept/x/../reports/{f}", "skill://dept/reports?q={id}")
+            first_skill = mcp_server(name = "t-a", skills = skill)
+            @test_throws ArgumentError register!(first_skill, ResourceTemplate(name = "t", uri_template = template))
+            first_template = mcp_server(name = "t-b")
+            register!(first_template, ResourceTemplate(name = "t", uri_template = template))
+            @test_throws ArgumentError register!(first_template, skill)
         end
     end
 
@@ -878,6 +1006,26 @@
         @test haskey(discover(), "resources")
         @test haskey(discover()["extensions"], "io.modelcontextprotocol/skills")
         @test M.modern_method_available(server, "resources/list")
+        # Discovery never shows resources without the extension, or the reverse,
+        # on a server whose resources come from its skills
+        for _ in 1:20
+            fresh = mcp_server(name = "fresh-caps", capabilities = M.Capability[M.ToolCapability()])
+            fresh_state = ServerState()
+            answers = Channel{Tuple{Bool,Bool}}(Inf)
+            asker = Threads.@spawn begin
+                for _ in 1:50
+                    caps = JSON3.read(process_message(fresh, fresh_state, JSON3.write(Dict(
+                        "jsonrpc" => "2.0", "id" => 1, "method" => "server/discover",
+                        "params" => Dict("_meta" => skills_meta())))))["result"]["capabilities"]
+                    put!(answers, (haskey(caps, "resources"),
+                                   haskey(get(caps, "extensions", Dict()), "io.modelcontextprotocol/skills")))
+                end
+            end
+            register!(fresh, MCPSkill(name = "late", description = "d", body = "b"))
+            wait(asker)
+            close(answers)
+            @test all(pair -> pair[1] == pair[2], collect(answers))
+        end
         # A server that declared resources itself keeps its own declaration
         own = mcp_server(name = "own", capabilities = M.Capability[M.ResourceCapability(list_changed = true)],
                          skills = MCPSkill(name = "s", description = "d", body = "b"))
@@ -935,13 +1083,20 @@
     @testset "size extremes cost what they need" begin
         # A frontmatter that cannot fit is refused before its header is written
         huge = "x"^(16 * 1024 * 1024 + 1)
-        @test_throws r"frontmatter and SKILL.md total more than" MCPSkill(
+        @test_throws r"frontmatter and files total more than" MCPSkill(
             name = "huge", description = "d", body = "b", frontmatter = Dict("license" => huge))
         refusal = @allocated try
             MCPSkill(name = "huge", description = "d", body = "b", frontmatter = Dict("license" => huge))
         catch
         end
         @test refusal < 4 * 1024 * 1024
+        # ...and nothing that fits is refused by that check: leading blank lines of
+        # a body are not served, so they do not count
+        blank = MCPSkill(name = "blank", description = "d", body = "\n"^(16 * 1024 * 1024 - 1) * "b")
+        @test sizeof(blank.files[1].content) < 100
+        @test_throws r"frontmatter and files total more than" MCPSkill(
+            name = "full", description = "d", body = "b",
+            files = Dict("a.bin" => "x"^(16 * 1024 * 1024 - 10)), frontmatter = Dict("license" => "y"^20))
         # A file under many folders: every level is listed once, and building it
         # does not redo each ancestor for each level
         deep = join(fill("d", 128), "/") * "/leaf.md"
