@@ -749,7 +749,8 @@
                 # temporary folder's path is too long for one this part is left out)
                 listener = try
                     HTTP.Sockets.listen(joinpath(dir, "tool.sock"))
-                catch
+                catch e
+                    (e isa Base.IOError && e.code == Base.UV_ENAMETOOLONG) || rethrow()
                     nothing
                 end
                 if listener !== nothing
@@ -818,7 +819,7 @@
                         files, Set{String}(), Ref(0), dir, pinned, joinpath(base, "elsewhere"), "references")
                     @test files == Dict("references/guide.md" => "guide")
                 finally
-                    close(pinned)
+                    Base.close(pinned)
                 end
 
                 # The limits end the read where they are passed
@@ -1100,7 +1101,7 @@
             end
             register!(fresh, MCPSkill(name = "late", description = "d", body = "b"))
             wait(asker)
-            close(answers)
+            Base.close(answers)
             @test all(pair -> pair[1] == pair[2], collect(answers))
         end
         # A server that declared resources itself keeps its own declaration
@@ -1124,7 +1125,7 @@
             end
             register!(busy, MCPSkill(name = "late", description = "d", body = "b"))
             wait(reader)
-            close(seen)
+            Base.close(seen)
             @test all(pair -> !pair[1] || pair[2], collect(seen))
         end
     end
