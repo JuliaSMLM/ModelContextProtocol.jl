@@ -227,7 +227,7 @@ function MCPSkill(; description::AbstractString,
         # A folder without the file is turned away before it is read. This look
         # at the path only ever refuses; what is published is decided below,
         # from what the read itself found
-        ispath(skill_md) || islink(skill_md) || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
+        ispath(lstat(skill_md)) || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
         name === nothing && (name = basename(dir))
         raw_files, directories = read_skill_directory(dir)
         if !haskey(raw_files, "SKILL.md")
@@ -721,8 +721,9 @@ outside it; and a pipe or a device is recognized without being read from.
 
 The path to `dir` itself is taken as the author gave it: it is resolved once
 (`dir` may be a link to the folder) and the resolved folder is opened without
-following a link in its last place. Whoever can replace the folders above the
-skill folder decides which folder is read; that is outside what this guards.
+following a link in its last place. Whoever can replace the skill folder itself,
+or a folder above it, decides which folder is read; that is outside what this
+guards.
 
 # Arguments
 - `dir::String`: The skill directory
@@ -756,6 +757,18 @@ function read_skill_directory_pinned(dir::String)::Tuple{Dict{String,String},Set
     found, directories
 end
 
+# Whether the entry at `path`, looked at without following a link, is something a
+# skill does not publish: it is there, and it is neither a regular file nor a
+# folder (a link, a pipe, a socket, a device)
+function skill_entry_skipped(path::String)::Bool
+    entry = try
+        lstat(path)
+    catch
+        return false
+    end
+    ispath(entry) && !isfile(entry) && !isdir(entry)
+end
+
 # One level of the pinned walk. `handle` is the open directory; `path` is only
 # used to list its names. A name that is listed but is not in the open directory
 # (the path was pointed elsewhere meanwhile) fails to open and ends the read
@@ -782,16 +795,12 @@ function walk_pinned_skill_directory!(found::Dict{String,String}, directories::S
             # some systems)
             code in (Libc.ELOOP, Libc.EMLINK) && continue
             # Neither is a socket or another entry that cannot be opened for
-            # reading at all (ENXIO, EOPNOTSUPP). For any other failure the entry
-            # is looked at by path, which can only lead to skipping it: something
-            # that is there and is neither a file nor a folder is not published
-            code in (Libc.ENXIO, Libc.EOPNOTSUPP) && continue
-            entry = try
-                lstat(joinpath(path, name))
-            catch
-                nothing
-            end
-            entry !== nothing && ispath(entry) && !isfile(entry) && !isdir(entry) && continue
+            # reading at all. The error number alone does not say what the entry
+            # is, so it is looked at by path, without following a link: something
+            # that is there and is neither a file nor a folder is skipped. This
+            # look can only lead to skipping. A file or a folder that failed to
+            # open is never skipped: it fails the build, with the error it gave
+            skill_entry_skipped(joinpath(path, name)) && continue
             code == Libc.ENOENT && throw(ArgumentError(
                 "skill directory $dir: $(repr(child_rel)) changed while the skill was being read"))
             throw(ArgumentError(

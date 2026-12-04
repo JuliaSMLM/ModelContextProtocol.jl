@@ -745,14 +745,32 @@
 
                 # A socket that some local tool keeps in the folder is not
                 # published and does not stop the build
-                listener = HTTP.Sockets.listen(joinpath(dir, "tool.sock"))
-                try
-                    found, _ = M.read_skill_directory(dir)
-                    @test sort(collect(keys(found))) == ["SKILL.md", "references/guide.md"]
-                finally
-                    Base.close(listener)
-                    rm(joinpath(dir, "tool.sock"); force = true)
+                # (a socket's path has a short length limit, so where the
+                # temporary folder's path is too long for one this part is left out)
+                listener = try
+                    HTTP.Sockets.listen(joinpath(dir, "tool.sock"))
+                catch
+                    nothing
                 end
+                if listener !== nothing
+                    try
+                        found, _ = M.read_skill_directory(dir)
+                        @test sort(collect(keys(found))) == ["SKILL.md", "references/guide.md"]
+                    finally
+                        Base.close(listener)
+                        rm(joinpath(dir, "tool.sock"); force = true)
+                    end
+                end
+                # What decides the skip is what the entry is, not the error its
+                # open gave: with the open of a regular file made to fail the way
+                # a socket's does, the file is not dropped, the build fails
+                @test M.skill_entry_skipped(joinpath(dir, "pipe-gone")) == false
+                @test M.skill_entry_skipped(joinpath(dir, "references", "guide.md")) == false
+                @test M.skill_entry_skipped(joinpath(dir, "references")) == false
+                @test M.skill_entry_skipped(joinpath(dir, "linked.md")) == true
+                run(`mkfifo $(joinpath(dir, "pipe2"))`)
+                @test M.skill_entry_skipped(joinpath(dir, "pipe2")) == true
+                rm(joinpath(dir, "pipe2"))
 
                 # The folder may be named through a link: the path is resolved
                 # once, and the skill is named after the path that was given
@@ -765,6 +783,14 @@
                 mkpath(linked)
                 symlink(joinpath(dir, "SKILL.md"), joinpath(linked, "SKILL.md"))
                 @test_throws r"SKILL.md in .* is a symbolic link" MCPSkill(path = linked, description = "d")
+                # ...also when the link leads nowhere, or to itself
+                for target in (joinpath(base, "no-such-file"), joinpath(base, "looped", "SKILL.md"))
+                    looped = joinpath(base, "looped")
+                    rm(looped; force = true, recursive = true)
+                    mkpath(looped)
+                    symlink(target, joinpath(looped, "SKILL.md"))
+                    @test_throws r"SKILL.md in .* is a symbolic link" MCPSkill(path = looped, description = "d")
+                end
                 @test_throws r"has no SKILL.md" MCPSkill(path = joinpath(base, "elsewhere"), description = "d")
                 # A file that cannot be read is named as that, not as a change
                 if ccall(:geteuid, Cuint, ()) != 0

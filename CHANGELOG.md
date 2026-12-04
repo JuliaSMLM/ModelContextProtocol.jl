@@ -27,8 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registered there, are refused. While a skill is registered, a `skill` URI that
   has no such comparable form (userinfo, a port, a query, a fragment, a malformed
   escape) is neither registered nor served. On POSIX systems a skill folder is read
-  through open directory handles without following links, so a folder changed
-  during the read cannot lead it outside. The conformance suite's three Skills
+  through open directory handles without following links, so a file or folder
+  inside it that is changed during the read cannot lead the read outside (the path
+  to the skill folder itself is trusted as given). The conformance suite's three Skills
   scenarios run in CI.
 - **URL-mode elicitation**: `elicit_url_request(message, url)` builds an
   `elicitation/create` input request with `mode: "url"`, for interactions that must
