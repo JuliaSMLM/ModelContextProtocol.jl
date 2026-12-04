@@ -763,8 +763,7 @@
                     end
                 end
                 # What decides the skip is what the entry is, not the error its
-                # open gave: with the open of a regular file made to fail the way
-                # a socket's does, the file is not dropped, the build fails
+                # open gave (the walk itself is put to this test further down)
                 @test M.skill_entry_skipped(joinpath(dir, "pipe-gone")) == false
                 @test M.skill_entry_skipped(joinpath(dir, "references", "guide.md")) == false
                 @test M.skill_entry_skipped(joinpath(dir, "references")) == false
@@ -820,6 +819,35 @@
                     @test files == Dict("references/guide.md" => "guide")
                 finally
                     Base.close(pinned)
+                end
+
+                # The same stillness, for the skip. The open folder holds a socket
+                # named `x`; the path used for listing leads to a folder with a
+                # regular file `x`. The open fails the way a socket's does, and the
+                # look at the path sees a file. A file that failed to open is never
+                # skipped, so the read fails; it would come back empty if the error
+                # number alone decided
+                mkpath(joinpath(base, "sw", "in"))
+                mkpath(joinpath(base, "sw", "out"))
+                write(joinpath(base, "sw", "out", "x"), "file")
+                socket = try
+                    HTTP.Sockets.listen(joinpath(base, "sw", "in", "x"))
+                catch e
+                    (e isa Base.IOError && e.code == Base.UV_ENAMETOOLONG) || rethrow()
+                    nothing
+                end
+                if socket !== nothing
+                    descriptor = ccall(:open, Cint, (Cstring, Cint), joinpath(base, "sw", "in"), flags)
+                    pinned = Base.Filesystem.File(RawFD(descriptor))
+                    try
+                        files = Dict{String,String}()
+                        @test_throws r"\"x\" could not be opened" M.walk_pinned_skill_directory!(
+                            files, Set{String}(), Ref(0), dir, pinned, joinpath(base, "sw", "out"), "")
+                        @test isempty(files)
+                    finally
+                        Base.close(pinned)
+                        Base.close(socket)
+                    end
                 end
 
                 # The limits end the read where they are passed
