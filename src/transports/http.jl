@@ -1218,6 +1218,18 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             return nothing
         end
 
+        # A notification whose version marker is not a string is acknowledged and
+        # dropped here, before any session is checked or created: it is not a
+        # legacy message, and the modern era defines no client notifications on
+        # this transport. (A request with such a marker was refused above.)
+        if is_notification && marker_mistyped
+            @debug "Dropping a notification whose protocol version marker is not a string"
+            HTTP.setstatus(stream, 202)
+            HTTP.setheader(stream, "Content-Length" => "0")
+            HTTP.startwrite(stream)
+            return nothing
+        end
+
         # Session validation - only check after we know if it's initialization.
         # Modern-era requests are exempt: the modern transport removed protocol
         # sessions, so a stateless request without a legacy session ID must not be

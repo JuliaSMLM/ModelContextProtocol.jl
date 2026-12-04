@@ -628,6 +628,16 @@
             @test transport.session_id === nothing
         end
 
+        # A notification with such a marker is acknowledged and dropped without a
+        # session being created for it, whatever it is called
+        for method in ("notifications/initialized", "initialize")
+            r = post(base, Dict("jsonrpc" => "2.0", "method" => method,
+                                "params" => Dict("_meta" => marked(nothing))))
+            @test r.status == 202
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+            @test transport.session_id === nothing
+        end
+
         # A well-formed legacy initialize still creates the session
         init = post(vcat(base, ["MCP-Protocol-Version" => "2025-11-25"]), initialize(4))
         @test init.status == 200
@@ -636,14 +646,21 @@
         @test server.legacy_state !== nothing && !server.legacy_state.initialized
 
         # A notification with such a marker is acknowledged and dropped, without
-        # the legacy headers: it does not complete the legacy handshake
-        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
-            "jsonrpc" => "2.0", "method" => "notifications/initialized",
-            "params" => Dict("_meta" => marked(nothing))))
-        @test r.status == 202
-        @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        # the legacy headers, and the session is not looked at (the right one,
+        # none, a wrong one): it does not complete the legacy handshake
+        for hdrs in (vcat(base, ["Mcp-Session-Id" => session]), base,
+                     vcat(base, ["Mcp-Session-Id" => "not-the-session"]))
+            r = post(hdrs, Dict(
+                "jsonrpc" => "2.0", "method" => "notifications/initialized",
+                "params" => Dict("_meta" => marked(nothing))))
+            @test r.status == 202
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        end
         sleep(0.5)
         @test !server.legacy_state.initialized
+        # An ordinary notification still needs its session
+        r = post(base, Dict("jsonrpc" => "2.0", "method" => "notifications/initialized"))
+        @test r.status == 400
         # ...and the ordinary one does
         r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
             "jsonrpc" => "2.0", "method" => "notifications/initialized"))

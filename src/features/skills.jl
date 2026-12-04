@@ -224,19 +224,25 @@ function MCPSkill(; description::AbstractString,
         isdirpath(dir) && dirname(dir) != dir && (dir = dirname(dir))
         isdir(dir) || throw(ArgumentError("skill directory not found: $dir"))
         skill_md = joinpath(dir, "SKILL.md")
-        islink(skill_md) && throw(ArgumentError(
-            "SKILL.md in $dir is a symbolic link; symbolic links are not published, so the skill would have no SKILL.md"))
-        isfile(skill_md) || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
+        # A folder without the file is turned away before it is read. This look
+        # at the path only ever refuses; what is published is decided below,
+        # from what the read itself found
+        ispath(skill_md) || islink(skill_md) || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
         name === nothing && (name = basename(dir))
         raw_files, directories = read_skill_directory(dir)
-        haskey(raw_files, "SKILL.md") || throw(ArgumentError("skill directory has no SKILL.md: $dir"))
+        if !haskey(raw_files, "SKILL.md")
+            islink(skill_md) && throw(ArgumentError(
+                "SKILL.md in $dir is a symbolic link; symbolic links are not published, so the skill would have no SKILL.md"))
+            throw(ArgumentError("skill directory has no SKILL.md: $dir"))
+        end
         skill_body = strip_frontmatter_header(raw_files["SKILL.md"])
     else
         name === nothing && throw(ArgumentError("MCPSkill built from `body` needs a `name`"))
         # The limits are checked on what was given, before anything is copied
         length(files) >= SKILL_MAX_RESOURCES && throw(ArgumentError(
             "`files` has $(length(files)) entries; with SKILL.md the extension's limit is $SKILL_MAX_RESOURCES files per skill"))
-        given = sizeof(body)
+        # The body counts as it will be served: leading blank lines are dropped
+        given = sizeof(lstrip(body, ['\r', '\n']))
         given > SKILL_MAX_TOTAL_BYTES && throw(ArgumentError(
             "`body` is more than $SKILL_MAX_TOTAL_BYTES bytes (16 MiB), the extension's limit per skill"))
         for (rel, content) in files
@@ -400,16 +406,33 @@ SkillCatalog() = SkillCatalog(MCPSkill[], Dict{String,SkillFile}(), 0)
 """
     skill_scheme(uri::AbstractString) -> Bool
 
-Whether a URI (or URI template) is in the `skill` scheme, however the scheme is
-capitalized.
+Whether a URI (or URI template) is in the `skill` scheme, as generously as any
+client might read it: the ASCII letters of `skill:` in either case, after and
+between any spaces and control characters. (URL parsers in browsers and in Node
+drop leading spaces and control characters, and tabs and line breaks anywhere,
+before they read a URL.) Only ASCII letters count: `ſkill:` is another scheme.
+
+Being recognized here does not make a URI well formed. A recognized URI that
+`skill_uri_key` gives no key is the case the generosity is for: it is refused,
+not passed on as some other kind of URI.
 
 # Arguments
 - `uri::AbstractString`: A URI or URI template
 
 # Returns
-- `Bool`: true for `skill:...`
+- `Bool`: true when a client could take the text for a `skill:` URI
 """
-skill_scheme(uri::AbstractString)::Bool = occursin(r"\Askill:"i, uri)
+function skill_scheme(uri::AbstractString)::Bool
+    wanted = codeunits("skill:")
+    matched = 0
+    for b in codeunits(uri)
+        b <= 0x20 && continue
+        matched += 1
+        ((0x41 <= b <= 0x5a) ? b + 0x20 : b) == wanted[matched] || return false
+        matched == length(wanted) && return true
+    end
+    false
+end
 
 """
     skill_uri_key(uri::AbstractString; template::Bool=false) -> Union{String,Nothing}
@@ -429,7 +452,8 @@ files' URIs are their own keys.
 
 Everything else has no key: userinfo, a port (an empty one too), an empty or
 missing authority, a query, a fragment, a malformed escape, a character outside
-the lists above. Such a URI is not interpreted further. A server that has a skill
+the lists above (a space before the scheme included), and, in a template, a `.`
+or `..` segment. Such a URI is not interpreted further. A server that has a skill
 registered neither registers nor serves it, so the question of what it might be
 equivalent to does not arise.
 
@@ -443,15 +467,27 @@ equivalent to does not arise.
 """
 function skill_uri_key(uri::AbstractString; template::Bool=false)::Union{String,Nothing}
     text = String(uri)
-    opening = match(r"\Askill://"i, text)
-    opening === nothing && return nothing
-    rest = SubString(text, 1 + ncodeunits(opening.match))
+    # `skill://` at the very start, in ASCII letters of either case
+    opening = codeunits("skill://")
+    bytes = codeunits(text)
+    length(bytes) >= length(opening) || return nothing
+    for (i, wanted) in enumerate(opening)
+        b = bytes[i]
+        ((0x41 <= b <= 0x5a) ? b + 0x20 : b) == wanted || return nothing
+    end
+    rest = SubString(text, 1 + length(opening))
     slash = findfirst('/', rest)
     authority = canonical_uri_part(slash === nothing ? rest : SubString(rest, 1, prevind(rest, slash)),
                                    true, template)
     (authority === nothing || isempty(authority)) && return nothing
     path = canonical_uri_part(slash === nothing ? SubString("") : SubString(rest, slash), false, template)
     path === nothing && return nothing
+    if template
+        # In a template a `.` or `..` segment is not resolved: beside a variable,
+        # where it leads depends on the variable's value. Such a template has no key
+        any(segment -> segment == "." || segment == "..", split(path, '/')) && return nothing
+        return "skill://" * authority * path
+    end
     "skill://" * authority * resolve_dot_segments(path)
 end
 
@@ -680,8 +716,13 @@ everything below it is opened relative to the handle of the directory it is in,
 never by a path from the top and never through a symbolic link. Each entry is
 opened first and examined afterwards on the open handle, and a regular file is
 read from that same handle. So there is no moment between a check and a read at
-which a file, or a folder above it, can be replaced by a link that leads outside
-`dir`; and a pipe or a device is recognized without being read from.
+which a file, or a folder inside `dir`, can be replaced by a link that leads
+outside it; and a pipe or a device is recognized without being read from.
+
+The path to `dir` itself is taken as the author gave it: it is resolved once
+(`dir` may be a link to the folder) and the resolved folder is opened without
+following a link in its last place. Whoever can replace the folders above the
+skill folder decides which folder is read; that is outside what this guards.
 
 # Arguments
 - `dir::String`: The skill directory
@@ -690,15 +731,25 @@ which a file, or a folder above it, can be replaced by a link that leads outside
 - The files (relative path => bytes, as a string) and the relative directory paths
 """
 function read_skill_directory_pinned(dir::String)::Tuple{Dict{String,String},Set{String}}
-    flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_DIRECTORY | Base.Filesystem.JL_O_CLOEXEC
-    root = ccall(:open, Cint, (Cstring, Cint), dir, flags)
+    # The path the author gave is resolved once, and the folder it names is then
+    # opened without following a link in its last place: if that folder is
+    # replaced by a link between the two steps, the open fails
+    resolved = try
+        realpath(dir)
+    catch e
+        e isa Base.IOError || rethrow()
+        throw(ArgumentError("skill directory not found: $dir"))
+    end
+    flags = Base.Filesystem.JL_O_RDONLY | Base.Filesystem.JL_O_DIRECTORY |
+            Base.Filesystem.JL_O_NOFOLLOW | Base.Filesystem.JL_O_CLOEXEC
+    root = ccall(:open, Cint, (Cstring, Cint), resolved, flags)
     root < 0 && throw(ArgumentError(
         "skill directory $dir could not be opened: $(Libc.strerror(Libc.errno()))"))
     handle = Base.Filesystem.File(RawFD(root))
     found = Dict{String,String}()
     directories = Set{String}()
     try
-        walk_pinned_skill_directory!(found, directories, Ref(0), dir, handle, dir, "")
+        walk_pinned_skill_directory!(found, directories, Ref(0), dir, handle, resolved, "")
     finally
         Base.close(handle)  # this module has a `close` of its own for transports
     end
@@ -728,10 +779,23 @@ function walk_pinned_skill_directory!(found::Dict{String,String}, directories::S
         if descriptor < 0
             code = Libc.errno()
             # A symbolic link is not followed and not published (ELOOP; EMLINK on
-            # some systems). Anything else means the folder changed under the read
+            # some systems)
             code in (Libc.ELOOP, Libc.EMLINK) && continue
+            # Neither is a socket or another entry that cannot be opened for
+            # reading at all (ENXIO, EOPNOTSUPP). For any other failure the entry
+            # is looked at by path, which can only lead to skipping it: something
+            # that is there and is neither a file nor a folder is not published
+            code in (Libc.ENXIO, Libc.EOPNOTSUPP) && continue
+            entry = try
+                lstat(joinpath(path, name))
+            catch
+                nothing
+            end
+            entry !== nothing && ispath(entry) && !isfile(entry) && !isdir(entry) && continue
+            code == Libc.ENOENT && throw(ArgumentError(
+                "skill directory $dir: $(repr(child_rel)) changed while the skill was being read"))
             throw(ArgumentError(
-                "skill directory $dir: $(repr(child_rel)) changed while the skill was being read ($(Libc.strerror(code)))"))
+                "skill directory $dir: $(repr(child_rel)) could not be opened: $(Libc.strerror(code))"))
         end
         child = Base.Filesystem.File(RawFD(descriptor))
         try

@@ -743,6 +743,36 @@
                 end
                 rm(joinpath(dir, "pipe"))
 
+                # A socket that some local tool keeps in the folder is not
+                # published and does not stop the build
+                listener = HTTP.Sockets.listen(joinpath(dir, "tool.sock"))
+                try
+                    found, _ = M.read_skill_directory(dir)
+                    @test sort(collect(keys(found))) == ["SKILL.md", "references/guide.md"]
+                finally
+                    Base.close(listener)
+                    rm(joinpath(dir, "tool.sock"); force = true)
+                end
+
+                # The folder may be named through a link: the path is resolved
+                # once, and the skill is named after the path that was given
+                symlink(dir, joinpath(base, "alias"))
+                aliased = MCPSkill(path = joinpath(base, "alias"), description = "d")
+                @test aliased.name == "alias"
+                @test [f.path for f in aliased.files] == ["SKILL.md", "references/guide.md"]
+                # A SKILL.md that is a link is said to be one, from what was read
+                linked = joinpath(base, "linked-skill")
+                mkpath(linked)
+                symlink(joinpath(dir, "SKILL.md"), joinpath(linked, "SKILL.md"))
+                @test_throws r"SKILL.md in .* is a symbolic link" MCPSkill(path = linked, description = "d")
+                @test_throws r"has no SKILL.md" MCPSkill(path = joinpath(base, "elsewhere"), description = "d")
+                # A file that cannot be read is named as that, not as a change
+                if ccall(:geteuid, Cuint, ()) != 0
+                    chmod(joinpath(dir, "references", "guide.md"), 0o000)
+                    @test_throws r"could not be opened: Permission denied" M.read_skill_directory(dir)
+                    chmod(joinpath(dir, "references", "guide.md"), 0o644)
+                end
+
                 # The moment the reviewers asked about, made to stand still: the
                 # folder `references` is open, and its path now leads to a folder
                 # outside the skill. Names are listed through the path; every file
@@ -825,12 +855,19 @@
                            "skill://dept/reports/%ZZ/../SKILL.md", "skill://dept/reports/%4", "skill://dept/reports/%",
                            "skill://de%2Fpt/reports", "skill://[::1]/reports", "skill://dept/reports/café",
                            "skill://dépt/reports", "skill://dept/re ports", "skill://dept/a\\b", "skill://dept/{x}",
-                           "skill://dept/reports\n", "skill://", "skill://~dept/x")
+                           "skill://dept/reports\n", "skill://", "skill://~dept/x",
+                           # what a lenient client would strip before reading a URL
+                           " skill://dept/reports/SKILL.md", "\n\tSKILL://dept/reports", "sk\till://dept/reports",
+                           "skill ://dept/reports")
             @test M.skill_scheme(unreadable)
             @test key(unreadable) === nothing
         end
-        @test !M.skill_scheme("file:///a/skill://dept") && !M.skill_scheme(" skill://dept/x")
+        @test !M.skill_scheme("file:///a/skill://dept") && !M.skill_scheme("skil") && !M.skill_scheme("")
         @test M.skill_scheme("SKILL://dept/x") && M.skill_scheme("sKiLl:whatever")
+        # Only ASCII letters spell the scheme: a look-alike is another scheme, and
+        # is not answered from a skill
+        @test !M.skill_scheme("ſkill://dept/reports/SKILL.md") && key("ſkill://dept/reports/SKILL.md") === nothing
+        @test key("sKill://dept/reports/SKILL.md") == "skill://dept/reports/SKILL.md"
         # A long URI is handled in one pass
         long = "skill://dept/" * ("a%41/"^200_000)
         @test key(long) == "skill://dept/" * ("aA/"^200_000)
@@ -865,6 +902,12 @@
                       "skill://dept/reports?x=1", "skill://dept/reports#top",
                       "skill://dept/reports/%ZZ/../SKILL.md", "skill://other:8080/far/away",
                       "skill:reports")
+        # A space before the scheme: whether a resource can be built with such a
+        # URI depends on the URI parser's version, so the refusal is checked where
+        # it is decided, and the read is checked to find nothing either way
+        @test occursin("not in the form skill URIs have",
+                       M.skill_space_conflict((skill,), " skill://dept/reports/SKILL.md"))
+        @test M.skill_space_conflict((skill,), "ſkill://dept/reports/SKILL.md") === nothing
         # Beside a skill, a resource inside it is refused, and so is one in the
         # skill scheme that cannot be compared with it: skill first...
         first_skill = mcp_server(name = "spell-a", skills = skill)
@@ -912,6 +955,10 @@
             @test contents[1]["uri"] == skill.uri && contents[1]["text"] == skill.files[1].content
             @test call("skills/get", Dict("uri" => uri))["result"]["skill"]["uri"] == skill.uri
         end
+        for uri in (" skill://dept/reports/SKILL.md", "ſkill://dept/reports/SKILL.md")
+            @test haskey(call("resources/read", Dict("uri" => uri)), "error")
+            @test call("skills/get", Dict("uri" => uri))["error"]["code"] == -32602
+        end
         for uri in ("skill://DEPT/reports/extra.txt", "skill://dept/reports/sub/../missing.md", unreadable...)
             @test call("resources/read", Dict("uri" => uri))["error"]["code"] == -32602
             @test call("skills/get", Dict("uri" => uri))["error"]["code"] == -32602
@@ -938,20 +985,24 @@
         # Inside: the leading segments are the skill's, literally, once the
         # template is written in the comparison form
         for template in ("skill://dept/reports/{file}", "skill://dept/reports/a/{b}/c", "skill://dept/reports",
-                         "skill://DEPT/re%70orts/{file}", "skill://dept/x/../reports/{f}",
-                         "skill://dept/reports/./{f}")
+                         "skill://DEPT/re%70orts/{file}")
             @test occursin("lies inside", conflict(template))
         end
         # Beside it, or reaching it only through a variable: registered
         for template in ("skill://dept/reports{year}/index",        # reports2026 is not reports
-                         "skill://dept/reports/../archive/{f}",     # resolves to skill://dept/archive/{f}
                          "skill://dept/{name}", "skill://{team}/reports/x", "skill://dept/reports-old/{file}",
                          "skill://dept", "file:///dept/reports/{f}", "{scheme}://dept/reports/x")
             @test conflict(template) === nothing
         end
         # No comparison form: every URI it could match would be refused by a read
+        # ...and `.` or `..` segments in a template are not resolved, because beside
+        # a variable they lead where the variable's value says (`{part}` = `.`
+        # makes the fourth of these a sibling of the skill, not a part of it)
         for template in ("skill://dept/reports?q={id}", "skill://dept/reports#{part}", "skill://dept:{port}/reports",
-                         "skill://dept/{bad name}", "skill://dept/{}", "skill://dept/%ZZ/{f}", "skill:{rest}")
+                         "skill://dept/{bad name}", "skill://dept/{}", "skill://dept/%ZZ/{f}", "skill:{rest}",
+                         "skill://dept/x/../reports/{f}", "skill://dept/reports/./{f}",
+                         "skill://dept/reports/../archive/{f}", "skill://dept/{part}/../reports/{f}",
+                         " skill://dept/reports/{f}")
             @test occursin("not in the form skill URIs have", conflict(template))
         end
         yearly(uri, vars) = "report for " * vars["year"]
@@ -1094,6 +1145,9 @@
         # a body are not served, so they do not count
         blank = MCPSkill(name = "blank", description = "d", body = "\n"^(16 * 1024 * 1024 - 1) * "b")
         @test sizeof(blank.files[1].content) < 100
+        padded = MCPSkill(name = "padded", description = "d", body = "\n"^(16 * 1024 * 1024 + 1) * "b",
+                          files = Dict("a.md" => "x"))
+        @test sum(f -> sizeof(f.content), padded.files) < 100
         @test_throws r"frontmatter and files total more than" MCPSkill(
             name = "full", description = "d", body = "b",
             files = Dict("a.bin" => "x"^(16 * 1024 * 1024 - 10)), frontmatter = Dict("license" => "y"^20))

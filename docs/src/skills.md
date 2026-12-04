@@ -76,7 +76,9 @@ On Linux, macOS and other POSIX systems the folder is read through open director
 handles, without following any link, so a folder that someone changes while the
 skill is being built cannot make the server publish a file from outside it. On
 Windows files are opened by path and compared with what the folder listing showed;
-there, build skills from a folder that only you can write to.
+there, build skills from a folder that only you can write to. On every system the
+path to the folder is taken as you give it (it may be a link to the folder):
+whoever can replace the folder itself, or one above it, decides what is read.
 
 ### The `SKILL.md` header
 
@@ -136,10 +138,11 @@ be registered, but it never answers for a URI inside a skill.
 
 While a skill is registered, the `skill` scheme is held to the form skill URIs
 have: `skill://`, a lowercase authority, a path. A URI in that scheme with
-userinfo, a port, a query, a fragment or a malformed percent-escape cannot be
-compared with a skill's URIs, so it is neither registered as a resource or
-template (an error, in either order) nor answered by a read. Other schemes, and a
-server without skills, are not affected.
+userinfo, a port, a query, a fragment, a malformed percent-escape or a space
+before it cannot be compared with a skill's URIs, so it is neither registered as a
+resource or template (an error, in either order) nor answered by a read. The same
+goes for a template with a `.` or `..` segment, which leads where its variables
+say. Other schemes, and a server without skills, are not affected.
 
 Only a skill's root and the folders inside it are directories:
 `resources/directory/read` on a prefix level (`skill://acme`, `skill://acme/billing`)
