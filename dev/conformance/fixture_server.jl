@@ -556,6 +556,29 @@ prompts = [
         ]),
 ]
 
+# ---- Skills extension (SEP-2640) fixtures: the sep-2640-skills-* scenarios ----
+# The scenarios discover skills dynamically. Two skills, one with a prefix and
+# nested directories, exercise the manifest, the SKILL.md resource metadata and
+# directory reads. The directory scenario reads the FIRST skill's root, so the
+# first skill is the one with subdirectories.
+skills = [
+    MCPSkill(
+        name = "pdf-processing",
+        prefix = "acme/docs",
+        description = "Extract, fill, and assemble PDF documents",
+        frontmatter = Dict("license" => "Apache-2.0"),
+        body = "# PDF processing\n\nPick a template from `templates/` and fill it.\n",
+        files = Dict(
+            "templates/invoice.md" => "# Invoice\n",
+            "templates/purchase-order.md" => "# Purchase order\n",
+            "templates/regional/eu.md" => "# EU variant\n",
+            "scripts/extract.py" => "print('extract')\n")),
+    MCPSkill(
+        name = "git-workflow",
+        description = "Follow this team's Git conventions for branching and commits",
+        body = "# Git workflow\n\nBranch from main, commit small, open a pull request.\n"),
+]
+
 server = mcp_server(
     capabilities = ModelContextProtocol.Capability[
         ModelContextProtocol.ToolCapability(list_changed = true),
@@ -571,6 +594,7 @@ server = mcp_server(
     resources = resources,
     resource_templates = templates,
     prompts = prompts,
+    skills = skills,
 )
 
 SERVER_REF[] = server

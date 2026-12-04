@@ -341,9 +341,14 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
         @debug "Version negotiation" client_requested=client_version negotiated=negotiated_version
     end
 
+    # One catalog for both answers: whether the Skills extension is advertised,
+    # and the resources capability that follows from it
+    catalog = skill_catalog(ctx.server)
+    skills_on = !isempty(catalog.skills)
+
     # Get full capabilities including available tools and resources
     current_capabilities = capabilities_to_protocol(
-        ctx.server.config.capabilities,
+        server_capabilities(ctx.server, catalog),
         ctx.server
     )
 
@@ -351,6 +356,16 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
     # clients that negotiated an earlier version (their task metadata is then
     # ignored and tools/call always runs synchronously, per spec)
     supports(negotiated_version, :tasks) || delete!(current_capabilities, "tasks")
+
+    # Extensions are negotiated in `initialize` on legacy sessions too (the
+    # extension lifecycle's documented practice): advertise Skills once a skill
+    # is registered, for hosts that use skills over the legacy handshake. Every
+    # legacy revision gets it: an extension does not depend on the revision, and
+    # the skill files are ordinary resources on all of them
+    if skills_on
+        extensions = get!(() -> LittleDict{String,Any}(), current_capabilities, "extensions")
+        extensions[SKILLS_EXTENSION_ID] = skills_extension_settings()
+    end
 
     # Create initialization result with the negotiated version
     server_info = Dict{String,Any}(
@@ -870,6 +885,15 @@ function handle_list_resources(ctx::RequestContext, params::ListResourcesParams)
             d
         end
 
+        # Each skill's SKILL.md is listed as an ordinary resource, named and
+        # described from its frontmatter; supporting files are readable but
+        # left out of the listing (skills/list carries the full manifest)
+        listed_skills = skill_catalog(ctx.server).skills
+        if !isempty(listed_skills)
+            resources = vcat(Any[r for r in resources],
+                             Any[skill_file_resource(s, s.files[1]) for s in listed_skills])
+        end
+
         # Create the result dictionary explicitly
         result_dict = LittleDict{String,Any}(
             "resources" => resources
@@ -918,6 +942,36 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
             error=ErrorInfo(
                 code=ErrorCodes.INVALID_URI,
                 message="Invalid URI format: $(params.uri)"
+            )
+        )
+    end
+
+    # A file of a registered skill: served byte-for-byte as its manifest
+    # describes, under the URI its manifest lists, for every spelling of that
+    # URI. This comes before everything else, so nothing registered beside the
+    # skill can answer for its files
+    catalog = skill_catalog(ctx.server)
+    if !isempty(catalog.skills) && skill_scheme(params.uri)
+        # The URI in the one form skill URIs are compared in, computed once
+        key = skill_uri_key(params.uri)
+        skill_contents = key === nothing ? nothing : read_skill_file(catalog, key)
+        skill_contents === nothing || return HandlerResult(
+            response = JSONRPCResponse(
+                id = ctx.request_id,
+                result = ReadResourceResult(contents = skill_contents)
+            )
+        )
+        # Everything under a skill's root is that skill's snapshot: a URI there
+        # that is not one of its files does not exist, whatever resource or
+        # template might otherwise match it (a host would have to treat such a
+        # read as a failed verification, since the skill's manifest does not list
+        # it). A `skill` URI with no comparison form cannot be shown to lie
+        # outside every skill, so it is not served either
+        (key === nothing || skill_root_containing(catalog, key) !== nothing) && return HandlerResult(
+            error=ErrorInfo(
+                code=ErrorCodes.RESOURCE_NOT_FOUND,
+                message="Resource not found: $(params.uri)",
+                data=Dict{String,Any}("uri" => params.uri)
             )
         )
     end
@@ -2073,8 +2127,10 @@ function handle_request(server::Server, state::ServerState, request::Request;
     # below this branch is the legacy (initialize-handshake) era. server/discover is
     # modern-only, so it always routes modern — a discover missing its required _meta
     # fields must get the modern validation error (-32602), not fall through to the
-    # legacy era's "unknown method".
-    if request.meta.protocol_version !== nothing || request.method == "server/discover"
+    # legacy era's "unknown method". A version that is present but not a string
+    # goes there too, to be refused: it is not a legacy request.
+    if request.meta.protocol_version !== nothing || request.meta.has_protocol_version ||
+       request.method == "server/discover"
         return handle_modern_request(server, state, request; authenticated_user=authenticated_user,
                                      param_headers=param_headers)
     end
@@ -2143,6 +2199,26 @@ function handle_request(server::Server, state::ServerState, request::Request;
                 # Handle null params (cursor is optional)
                 params = isnothing(request.params) ? ListTasksParams() : request.params::ListTasksParams
                 handle_list_tasks(ctx, params)
+            elseif request.method in SKILLS_METHODS && skills_enabled(ctx.server) &&
+                   ctx.state.protocol_version !== nothing
+                # Skills extension on a legacy session that has negotiated a
+                # revision through `initialize` (where the extension is
+                # advertised); isa guards, since malformed params are the client's
+                # error (-32602). Absent params mean the first page; params that
+                # were sent but could not be read do not
+                if request.method == "skills/list" && !request.meta.params_invalid
+                    handle_list_skills(ctx, request.params isa ListSkillsParams ?
+                                            request.params : ListSkillsParams())
+                elseif request.method == "skills/get" && request.params isa GetSkillParams
+                    handle_get_skill(ctx, request.params)
+                elseif request.method == "resources/directory/read" &&
+                       request.params isa ReadResourceDirectoryParams
+                    handle_read_resource_directory(ctx, request.params)
+                else
+                    HandlerResult(error=ErrorInfo(
+                        code=ErrorCodes.INVALID_PARAMS,
+                        message="Invalid params for $(request.method)"))
+                end
             else
                 HandlerResult(
                     error=ErrorInfo(

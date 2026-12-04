@@ -25,6 +25,7 @@ makedocs(;
             "Tools" => "tools.md",
             "Resources" => "resources.md",
             "Prompts" => "prompts.md",
+            "Skills" => "skills.md",
             "Transports" => "transports.md",
             "The Modern Era (2026-07-28)" => "modern.md",
             "Auto-Registration" => "auto-registration.md",

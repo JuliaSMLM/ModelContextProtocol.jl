@@ -108,7 +108,7 @@ function handle_subscriptions_listen(ctx::RequestContext,
 
     # Honor only what this server can actually deliver: list-changed types require
     # the corresponding capability, resource subscriptions require resources.subscribe
-    caps = ctx.server.config.capabilities
+    caps = server_capabilities(ctx.server)
     tool_lc = any(c -> c isa ToolCapability && c.list_changed, caps)
     prompt_lc = any(c -> c isa PromptCapability && c.list_changed, caps)
     res_lc = any(c -> c isa ResourceCapability && c.list_changed, caps)
@@ -386,9 +386,10 @@ function list_changed_declared(server::Server, kind::Symbol)::Bool
     T = LIST_CHANGED_CAPABILITY[kind]
     # findlast, not findfirst: capability serialization overwrites duplicates, so
     # the LAST entry of a type is what initialize advertised — gate on that one
-    idx = findlast(c -> c isa T, server.config.capabilities)
+    caps = server_capabilities(server)
+    idx = findlast(c -> c isa T, caps)
     idx === nothing && return false
-    server.config.capabilities[idx].list_changed === true
+    caps[idx].list_changed === true
 end
 
 """

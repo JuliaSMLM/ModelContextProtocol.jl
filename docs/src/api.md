@@ -43,6 +43,12 @@ PromptArgument
 PromptMessage
 ```
 
+### Skills
+
+```@docs
+MCPSkill
+```
+
 ## Content Types
 
 ### Abstract Types

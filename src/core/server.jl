@@ -2,13 +2,18 @@
 
 
 """
-    register!(server::Server, component::Union{Tool,Resource,MCPPrompt}) -> Server
+    register!(server::Server, component::Union{Tool,Resource,ResourceTemplate,MCPPrompt,MCPSkill}) -> Server
 
-Register a tool, resource, or prompt with the MCP server.
+Register a tool, resource, resource template, prompt or skill with the MCP server.
+
+A skill is checked again and copied: the server serves its own snapshot, and
+registration either publishes the whole skill or changes nothing. Everything under
+a skill's root URI belongs to that snapshot, so a resource or template there is
+refused (as is a skill whose root already holds one), and skills cannot be nested.
 
 # Arguments
 - `server::Server`: The server to register the component with
-- `component`: The component to register (can be a tool, resource, or prompt)
+- `component`: The component to register
 
 # Returns
 - `Server`: The server instance for method chaining
@@ -39,7 +44,15 @@ function register!(server::Server, tool::Tool)
 end
 
 function register!(server::Server, resource::Resource)
-    push!(server.resources, resource)
+    lock(server.skills_lock) do
+        # Everything under a registered skill's root is that skill's snapshot: a
+        # resource there would be readable without being in the skill's manifest
+        if hasproperty(resource, :uri)
+            conflict = skill_space_conflict(skill_catalog(server).skills, string(resource.uri))
+            conflict === nothing || throw(ArgumentError(conflict))
+        end
+        push!(server.resources, resource)
+    end
     server
 end
 
@@ -49,8 +62,91 @@ function register!(server::Server, prompt::MCPPrompt)
 end
 
 function register!(server::Server, template::ResourceTemplate)
-    push!(server.resource_templates, template)
+    lock(server.skills_lock) do
+        conflict = skill_space_conflict(skill_catalog(server).skills, template.uri_template; template = true)
+        conflict === nothing || throw(ArgumentError(conflict))
+        push!(server.resource_templates, template)
+    end
     server
+end
+
+function register!(server::Server, skill::MCPSkill)
+    # Everything that can fail happens before anything is published: the skill is
+    # checked and copied, and its entry serialized once
+    owned = owned_skill(skill)
+    entry_bytes = sizeof(JSON3.write(skill_entry(owned)))
+
+    # Advice about limits some hosts apply, from the catalog as it is now. It is
+    # given before the registration proper, outside the lock: whatever a logger
+    # does with it (raise, or register something itself) happens before anything
+    # is published and cannot lose or half-finish this registration
+    given = skill_registration_advice(skill_catalog(server), owned, entry_bytes)
+    foreach(message -> (@warn message), given)
+
+    late = lock(server.skills_lock) do
+        catalog = skill_catalog(server)
+        any(s -> s.uri == owned.uri, catalog.skills) &&
+            throw(ArgumentError("a skill is already registered at $(owned.uri)"))
+        # Nested skills are not served: an enclosing skill's manifest would have to
+        # list the nested skill's files exactly as the nested skill serves them,
+        # and two independently built snapshots cannot guarantee that
+        for other in catalog.skills
+            (startswith(owned.root, other.root * "/") || startswith(other.root, owned.root * "/")) &&
+                throw(ArgumentError(
+                    "skill $(owned.uri) and the registered skill $(other.uri) are nested; nested skills are not supported"))
+        end
+        # The skill's root must be free: a resource or template already serving a
+        # URI inside it would be readable there without being in the manifest
+        # ...and comparable: a `skill` URI that has no comparison form cannot be
+        # shown to lie outside the skill, so the skill is not served beside it
+        for resource in server.resources
+            hasproperty(resource, :uri) || continue
+            conflict = skill_space_conflict((owned,), string(resource.uri))
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
+        end
+        for template in server.resource_templates
+            conflict = skill_space_conflict((owned,), template.uri_template; template = true)
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
+        end
+        files = copy(catalog.files)
+        for f in owned.files
+            files[f.uri] = f
+        end
+        published = SkillCatalog(MCPSkill[catalog.skills..., owned], files,
+                                 catalog.listing_bytes + entry_bytes)
+
+        # The extension depends on Resources: a server declaring it must declare
+        # the resources capability too. That follows from the catalog (see
+        # `server_capabilities`), so this one assignment publishes the skill and
+        # the capability together and the configuration is left as it was
+        @atomic server.skill_catalog = published
+        # Advice that only became true because another registration got in
+        # between (two that cross a limit together)
+        setdiff(skill_registration_advice(catalog, owned, entry_bytes), given)
+    end
+    # The skill is registered by now: a logger that fails here must not make a
+    # finished registration look failed
+    for message in late
+        try
+            @warn message
+        catch
+        end
+    end
+    server
+end
+
+# What a registration should tell the author about limits some hosts apply, given
+# the catalog the skill is added to
+function skill_registration_advice(catalog::SkillCatalog, skill::MCPSkill,
+                                   entry_bytes::Int)::Vector{String}
+    advice = String[]
+    any(s -> s.name == skill.name && s.uri != skill.uri, catalog.skills) && push!(advice,
+        "Two registered skills are named '$(skill.name)'; hosts must tell them apart by their paths")
+    length(catalog.skills) >= SKILLS_PER_SERVER_SOFT_MAX && push!(advice,
+        "More than $SKILLS_PER_SERVER_SOFT_MAX skills are registered; some hosts show only the first $SKILLS_PER_SERVER_SOFT_MAX")
+    catalog.listing_bytes + entry_bytes > SKILLS_LISTING_SOFT_MAX_BYTES && push!(advice,
+        "The skill listing is over 512 KiB in total; some hosts keep only the skills that fit in that budget")
+    advice
 end
 
 """
@@ -96,7 +192,8 @@ function process_message(server::Server, state::ServerState, message::String;
     # requests) may deliver log records to the client again. Modern requests keep
     # the suppression the loop armed; handle_modern_request re-asserts it for
     # callers that don't go through the loop.
-    if !(parsed isa JSONRPCRequest && parsed.meta.protocol_version !== nothing)
+    if !(parsed isa JSONRPCRequest &&
+         (parsed.meta.protocol_version !== nothing || parsed.meta.has_protocol_version))
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
 

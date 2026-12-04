@@ -68,6 +68,7 @@ include("transports/http.jl")
 # 3b. Task store for MCP Tasks (SEP-1686, experimental; Server holds a TaskStore)
 include("features/tasks.jl")
 include("features/subscriptions.jl")
+include("features/skills.jl")
 
 # 4. Server Type (depends on Transport)
 include("server_types.jl")
@@ -86,6 +87,7 @@ include("protocol/handlers.jl")
 include("protocol/modern.jl")
 include("protocol/subscriptions.jl")
 include("protocol/tasks_ext.jl")
+include("protocol/skills.jl")
 
 # 6. Serialization (needs all types)
 include("utils/serialization.jl")
@@ -108,6 +110,7 @@ export
     MCPTool, ToolParameter, MCPIcon,
     MCPResource, ResourceTemplate,
     MCPPrompt, PromptArgument, PromptMessage,
+    MCPSkill,  # Skills extension (io.modelcontextprotocol/skills): Agent Skills served over MCP
     
     # Content types for tool/resource responses
     Content, ResourceContents,  # Abstract types for type annotations

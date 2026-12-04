@@ -36,6 +36,11 @@ const MODERN_METHODS = Dict{String,Union{DataType,Nothing}}(
     "tasks/get" => nothing,
     "tasks/update" => nothing,
     "tasks/cancel" => nothing,
+    # Skills extension: present only while the server has skills (see
+    # modern_method_available)
+    "skills/list" => nothing,
+    "skills/get" => nothing,
+    "resources/directory/read" => nothing,
 )
 
 """
@@ -49,6 +54,9 @@ const MODERN_CACHEABLE_METHODS = Set([
     "resources/list",
     "resources/templates/list",
     "resources/read",
+    "skills/list",
+    "skills/get",
+    "resources/directory/read",
 ])
 
 # Caching hints. server/discover advertises a static shape for a server process, so a
@@ -190,8 +198,12 @@ shared caches and do not match the modern ServerCapabilities shape.
 - `HandlerResult`: The discovery result
 """
 function handle_discover(ctx::RequestContext)::HandlerResult
+    # One catalog for both answers: whether the Skills extension is advertised,
+    # and the resources capability that follows from it
+    catalog = skill_catalog(ctx.server)
+    skills_on = !isempty(catalog.skills)
     caps = LittleDict{String,Any}()
-    for c in ctx.server.config.capabilities
+    for c in server_capabilities(ctx.server, catalog)
         if c isa ToolCapability
             d = LittleDict{String,Any}()
             c.list_changed && (d["listChanged"] = true)
@@ -218,6 +230,9 @@ function handle_discover(ctx::RequestContext)::HandlerResult
     caps["extensions"] = LittleDict{String,Any}(
         TASKS_EXTENSION_ID => LittleDict{String,Any}()
     )
+    # The Skills extension is advertised once a skill is registered (register!
+    # has then made sure the resources capability is declared beside it)
+    skills_on && (caps["extensions"][SKILLS_EXTENSION_ID] = skills_extension_settings())
 
     result = LittleDict{String,Any}(
         "supportedVersions" => vcat(MODERN_PROTOCOL_VERSIONS, SUPPORTED_PROTOCOL_VERSIONS),
@@ -293,6 +308,17 @@ function dispatch_modern(ctx::RequestContext, request::Request)::HandlerResult
     elseif request.method == "subscriptions/listen"
         request.params isa SubscriptionsListenParams || return modern_invalid_params(ctx, request.method)
         handle_subscriptions_listen(ctx, request.params)
+    elseif request.method == "skills/list"
+        # A modern request always carries params (its _meta), so params that
+        # failed to parse are invalid, never absent
+        request.params isa ListSkillsParams || return modern_invalid_params(ctx, request.method)
+        handle_list_skills(ctx, request.params)
+    elseif request.method == "skills/get"
+        request.params isa GetSkillParams || return modern_invalid_params(ctx, request.method)
+        handle_get_skill(ctx, request.params)
+    elseif request.method == "resources/directory/read"
+        request.params isa ReadResourceDirectoryParams || return modern_invalid_params(ctx, request.method)
+        handle_read_resource_directory(ctx, request.params)
     elseif request.method in ("tasks/get", "tasks/update", "tasks/cancel")
         # Capability gating comes FIRST: a non-declaring client gets -32021 even
         # with malformed params (the extension's error rules take precedence over
@@ -335,9 +361,12 @@ and the callable surface must agree.
 """
 function modern_method_available(server::Server, method::String)::Bool
     haskey(MODERN_METHODS, method) || return false
+    # The advertised surface and the callable one agree: the Skills methods
+    # exist exactly when the extension is advertised
+    method in SKILLS_METHODS && return skills_enabled(server)
     cap = MODERN_METHODS[method]
     cap === nothing && return true
-    any(c -> c isa cap, server.config.capabilities)
+    any(c -> c isa cap, server_capabilities(server))
 end
 
 """
@@ -390,6 +419,19 @@ function handle_modern_request(server::Server, state::ServerState, request::Requ
     task_local_storage(:mcp_suppress_log_notifications, true)
 
     version = request.meta.protocol_version
+
+    # A version that was sent but is not a string (a number, null, an object) is
+    # the client's error. It is never read as "no version", which would hand the
+    # request to a legacy session and answer it under another era's rules
+    if version === nothing && request.meta.has_protocol_version
+        return JSONRPCError(
+            id = request.id,
+            error = ErrorInfo(
+                code = ErrorCodes.INVALID_PARAMS,
+                message = "Invalid _meta field: $(META_PROTOCOL_VERSION) must be a string"
+            )
+        )
+    end
 
     # server/discover routes here even without modern _meta (it exists in no other
     # era); a missing protocolVersion is a missing REQUIRED field -> Invalid params
