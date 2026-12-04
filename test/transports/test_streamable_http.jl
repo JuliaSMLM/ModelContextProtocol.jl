@@ -717,7 +717,7 @@
             # RFC 9110 — SSE is named only in the second one, and the request
             # must not be rejected.)
             body2 = listen_body("sub-2")
-            sock = HTTP.Sockets.connect("127.0.0.1", port)
+            sock = Sockets.connect("127.0.0.1", port)
             write(sock,
                 "POST / HTTP/1.1\r\n" *
                 "Host: 127.0.0.1:$port\r\n" *
@@ -891,7 +891,7 @@
             )
             @test response.status == 403
         catch e
-            if e isa HTTP.ExceptionRequest.StatusError
+            if e isa HTTP.StatusError
                 @test e.response.status == 403
             else
                 # Rethrow unexpected errors

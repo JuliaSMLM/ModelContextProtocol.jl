@@ -67,7 +67,7 @@ function fetch_github_user(token::String)
         if e isa HTTP.StatusError
             # 401 = invalid token, other status codes are also failures
             return nothing
-        elseif e isa HTTP.RequestError
+        elseif HTTP.isrecoverable(e)
             @warn "GitHub API request failed" error=e
             return nothing
         else
@@ -103,7 +103,7 @@ function check_github_org_membership(token::String, org::String)
         if e isa HTTP.StatusError
             # 404 = not a member, 403 = org not found or no permission
             return false
-        elseif e isa HTTP.RequestError
+        elseif HTTP.isrecoverable(e)
             @warn "GitHub org membership check failed" error=e
             return false
         else

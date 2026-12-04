@@ -528,11 +528,11 @@ must cause a -32020 rejection.
 - `Union{String,Nothing,Symbol}`: Value, `nothing` (absent), or `:invalid`
 """
 function mcp_standard_header(request, name::String)
-    lname = lowercase(name)
-    values = [String(v) for (k, v) in HTTP.headers(request) if lowercase(String(k)) == lname]
+    values = HTTP.headers(request, name)
     isempty(values) && return nothing
     length(values) > 1 && return :invalid
     v = values[1]
+    occursin(",", v) && return :invalid
     all(b -> 0x20 <= b <= 0x7e || b == UInt8('\t'), codeunits(v)) || return :invalid
     return String(strip(v))
 end
@@ -547,17 +547,20 @@ unsafe bytes (the same rules `mcp_standard_header` applies) — the preflight in
 `handle_modern_request` rejects `:invalid` entries with -32020. Always returns a Dict
 (possibly empty) for HTTP requests: an EMPTY Dict still arms the
 missing-header-with-body-value check, which `nothing` (a transport with no
-headers at all, e.g. stdio) disables.
+headers at all, e.g. stdio) disables. A raw comma in a value is also treated as
+duplicated: HTTP.jl folds two instances of the same header name received
+back-to-back into one comma-joined value (RFC 9110 5.3), so mirrored parameter
+values that need a literal comma must use the Base64 sentinel form instead.
 """
 function collect_param_headers(request)::Dict{String,Any}
     out = Dict{String,Any}()
-    for (k, v) in HTTP.headers(request)
+    for (k, v) in request.headers
         lk = lowercase(String(k))
         startswith(lk, "mcp-param-") || continue
         suffix = lk[length("mcp-param-")+1:end]
         isempty(suffix) && continue
         s = String(v)
-        if haskey(out, suffix) ||
+        if haskey(out, suffix) || occursin(",", s) ||
            !all(b -> 0x20 <= b <= 0x7e || b == UInt8('\t'), codeunits(s))
             out[suffix] = :invalid
         else
@@ -871,6 +874,20 @@ function respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractStri
 end
 
 """
+    response_started(stream::HTTP.Stream)::Bool
+
+Return whether a server-side response has already begun on `stream` (headers
+sent, or an explicit/implicit `startwrite` call), so callers know whether it is
+still legal to send an error response. HTTP.jl v2 tracks this with an internal
+atomic `response_started` field (no public predicate exists), read here via
+`@atomic` field access rather than a struct-shape assumption that would break
+silently.
+"""
+function response_started(stream::HTTP.Stream)::Bool
+    @atomic :acquire stream.response_started
+end
+
+"""
     handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
 Handle incoming HTTP requests following the Streamable HTTP specification.
@@ -885,7 +902,7 @@ Returns a single JSON response per request.
 """
 function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     request = stream.message
-    method = HTTP.method(request)
+    method = request.method
     target = request.target
     path = HTTP.URI(target).path
 
@@ -916,8 +933,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     # matters: disable_auth() installs a middleware that accepts everyone anonymously,
     # which provides no rebinding protection at all.
     if !is_auth_enabled(transport) && is_loopback_host(transport.host)
-        host_values = [v for (k, v) in HTTP.headers(request) if lowercase(k) == "host"]
-        origin_values = [v for (k, v) in HTTP.headers(request) if lowercase(k) == "origin"]
+        host_values = HTTP.headers(request, "Host")
+        origin_values = HTTP.headers(request, "Origin")
         violation = if length(host_values) > 1 || length(origin_values) > 1
             # Duplicate authority headers are a smuggling vector: different components
             # may honor different copies, so reject outright
@@ -1031,8 +1048,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     # Made lenient to support clients like Claude Code that may not send correct Accept headers.
     # Repeated Accept fields are combined (RFC 9110: equivalent to comma-joined) —
     # HTTP.header would return only the first instance.
-    accept_header = join((String(v) for (k, v) in HTTP.headers(request)
-                          if lowercase(String(k)) == "accept"), ",")
+    accept_header = join(HTTP.headers(request, "Accept"), ",")
     if !contains(accept_header, "application/json") || !contains(accept_header, "text/event-stream")
         @debug "Client Accept header doesn't meet spec requirements" accept=accept_header expected="application/json, text/event-stream"
         # Continue anyway - the spec requirement is relaxed for compatibility
@@ -1093,9 +1109,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # gateway routing on the headers and a backend executing the legacy body
         # see two different requests, which is exactly the attack the mirrored
         # headers exist to prevent.
-        header_claims_modern = any(strip(String(v)) in MODERN_PROTOCOL_VERSIONS
-                                   for (k, v) in HTTP.headers(request)
-                                   if lowercase(String(k)) == "mcp-protocol-version")
+        header_claims_modern = any(strip(v) in MODERN_PROTOCOL_VERSIONS
+                                   for v in HTTP.headers(request, "MCP-Protocol-Version"))
         claims_modern = is_modern || header_claims_modern
 
         if is_invalid
@@ -1407,10 +1422,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         catch e
             if !(e isa InvalidStateException)
                 @debug "Error waiting for response" error=e
-                # nwritten starts at -1 and startwrite() sets it to 0, so this is
-                # HTTP.jl's own "response not started yet" signal (there is no
-                # public predicate for it) — only then is a 500 body still legal
-                if stream.nwritten < 0
+                if !response_started(stream)
                     HTTP.setstatus(stream, 500)
                     HTTP.setheader(stream, "Content-Type" => "application/json")
                     error_response = JSON3.write(Dict(
@@ -1441,7 +1453,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             @debug "Client disconnected while handling request" error=e
         else
             @error "Error handling request" error=e
-            if stream.nwritten < 0  # response not started (see comment above)
+            if !response_started(stream)
                 HTTP.setstatus(stream, 500)
                 HTTP.setheader(stream, "Content-Type" => "application/json")
                 error_response = JSON3.write(Dict(
@@ -1487,7 +1499,7 @@ function connect(transport::HttpTransport)
         @info "Starting HTTP server" host=transport.host port=transport.port endpoint=transport.endpoint
         
         # Start server in background (serve! returns immediately)
-        transport.server = HTTP.serve!(transport.host, transport.port; stream=true) do stream
+        transport.server = HTTP.listen!(transport.host, transport.port) do stream
             handle_request(transport, stream)
         end
     catch e

@@ -374,8 +374,8 @@ function fetch_jwks_http_body(url::String)
     body = nothing
     HTTP.open("GET", url, ["Accept-Encoding" => "identity", "Accept" => "application/json"];
               connect_timeout=10, readtimeout=10, retry=false) do io
-        HTTP.startread(io)
-        HTTP.status(io.message) == 200 || return
+        r = HTTP.startread(io)
+        r.status == 200 || return
         buf = IOBuffer()
         over = false
         while !eof(io)
@@ -575,8 +575,8 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
     catch e
         if e isa HTTP.StatusError
             return AuthResult("Introspection request failed: HTTP $(e.status)", :introspection_error)
-        elseif e isa HTTP.RequestError
-            return AuthResult("Introspection request failed: $(e.error)", :introspection_error)
+        elseif HTTP.isrecoverable(e)
+            return AuthResult("Introspection request failed: $(e)", :introspection_error)
         else
             rethrow(e)
         end

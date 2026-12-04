@@ -669,7 +669,7 @@ end
         port = rand(20000:40000)
         small = read(joinpath(fixture_dir, "jwks_test.json"), String)
         huge = "{\"keys\":[],\"pad\":\"" * repeat("A", ModelContextProtocol.MAX_JWKS_BYTES + 64) * "\"}"
-        server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+        server = HTTP.listen!("127.0.0.1", port) do http
             target = http.message.target
             HTTP.setstatus(http, 200)
             HTTP.setheader(http, "Content-Type" => "application/json")
@@ -724,7 +724,7 @@ end
     # explicitly asked for identity, and garbage "compressed" bytes otherwise.
     small = read(joinpath(@__DIR__, "fixtures", "jwks_test.json"), String)
     port = rand(20000:40000)
-    server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+    server = HTTP.listen!("127.0.0.1", port) do http
         enc = HTTP.header(http.message, "Accept-Encoding", "")
         HTTP.setstatus(http, 200)
         HTTP.setheader(http, "Content-Type" => "application/json")
