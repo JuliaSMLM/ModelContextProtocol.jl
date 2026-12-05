@@ -38,6 +38,100 @@ function get_params_type(method::String)::Union{Type,Nothing}
 end
 
 """
+    json_kind(x) -> String
+
+Name the JSON kind of a parsed value, for error messages.
+
+# Arguments
+- `x`: A value produced by `JSON.parse`
+
+# Returns
+- `String`: "object", "array", "string", "boolean", "number" or "null"
+"""
+json_kind(x)::String = x isa AbstractDict ? "object" : x isa AbstractVector ? "array" :
+                       x isa AbstractString ? "string" : x isa Bool ? "boolean" :
+                       x isa Number ? "number" : x === nothing ? "null" : string(typeof(x))
+
+"""
+    json_shape_error(T::Type, x, path::String) -> Union{String,Nothing}
+
+Check that the parsed JSON value `x` has the shape the field type `T` needs: an object for a dictionary or a struct, an array for a vector, a string, a number or a boolean, recursing into nested values.
+JSON.jl's typed construction is lenient where StructTypes was strict (it builds an empty `Dict` from `[]`), so a request is checked before it is constructed, and a malformed one is refused instead of running a handler.
+A field that is absent is not checked here.
+
+# Arguments
+- `T::Type`: The type the value will be constructed as
+- `x`: The parsed JSON value
+- `path::String`: Where the value sits in the request, for the message
+
+# Returns
+- `Union{String,Nothing}`: A description of the mismatch, or `nothing` when the shape fits
+"""
+function json_shape_error(@nospecialize(T::Type), @nospecialize(x), path::String)::Union{String,Nothing}
+    T === Any && return nothing
+    if T isa Union
+        x === nothing && Nothing <: T && return nothing
+        alternatives = [S for S in Base.uniontypes(T) if S !== Nothing]
+        errors = [json_shape_error(S, x, path) for S in alternatives]
+        any(isnothing, errors) && return nothing
+        # An optional field has one alternative besides null: its own message is the precise one
+        return length(errors) == 1 ? errors[1] : "$path has the wrong type ($(json_kind(x)))"
+    end
+    T === Nothing && return x === nothing ? nothing : "$path must be null, got $(json_kind(x))"
+    if T <: AbstractString
+        x isa AbstractString || return "$path must be a string, got $(json_kind(x))"
+    elseif T <: Bool
+        x isa Bool || return "$path must be a boolean, got $(json_kind(x))"
+    elseif T <: Number
+        (x isa Number && !(x isa Bool)) || return "$path must be a number, got $(json_kind(x))"
+    elseif T <: AbstractDict
+        x isa AbstractDict || return "$path must be an object, got $(json_kind(x))"
+        V = valtype(T)
+        for (k, v) in pairs(x)
+            err = json_shape_error(V, v, "$path.$k")
+            err === nothing || return err
+        end
+    elseif T <: AbstractVector
+        x isa AbstractVector || return "$path must be an array, got $(json_kind(x))"
+        E = eltype(T)
+        for (i, v) in enumerate(x)
+            err = json_shape_error(E, v, "$path[$i]")
+            err === nothing || return err
+        end
+    elseif isstructtype(T) && isconcretetype(T)
+        x isa AbstractDict || return "$path must be an object, got $(json_kind(x))"
+        for i in 1:fieldcount(T)
+            key = String(fieldname(T, i))
+            haskey(x, key) || continue
+            err = json_shape_error(fieldtype(T, i), x[key], "$path.$key")
+            err === nothing || return err
+        end
+    end
+    return nothing
+end
+
+"""
+    construct_params(T::Type, params) -> T
+
+Construct request params of type `T` from the parsed JSON object `params`, after checking its shape.
+
+# Arguments
+- `T::Type`: The params type for the request's method
+- `params`: The parsed `params` object
+
+# Returns
+- `T`: The constructed params
+
+# Throws
+- `ArgumentError`: When `params` does not have the shape `T` needs
+"""
+function construct_params(@nospecialize(T::Type), params)
+    err = json_shape_error(T, params, "params")
+    err === nothing || throw(ArgumentError(err))
+    return JSON.parse(JSON.json(params), T)
+end
+
+"""
     get_result_type(id::RequestId) -> Union{Type{<:ResponseResult},Nothing}
 
 Get the expected result type for a response based on the request ID.
@@ -243,12 +337,12 @@ function parse_request(raw::JSON.Object)::Request
             # (defaulting cursors etc.), so swallowing failures there would turn
             # malformed params into silent success
             try
-                JSON.parse(JSON.json(raw.params), params_type)
+                construct_params(params_type, raw.params)
             catch
                 nothing
             end
         else
-            JSON.parse(JSON.json(raw.params), params_type)
+            construct_params(params_type, raw.params)
         end
     else
         nothing
