@@ -457,8 +457,10 @@ end
 """
     canonicalize_json(x) -> Any
 
-Rebuild a JSON value with all object keys sorted (recursively), producing a
-serialization-stable structure for digesting. Non-container values pass through.
+Rebuild a JSON value with all object keys sorted (recursively), producing a serialization-stable structure for digesting.
+Numbers are put in one canonical form per value, as JSON3 parsed them: an integral number in the `Int64` range becomes that integer and any other number a `Float64`.
+A client that re-serializes `42.0` as `42` on a retry therefore resumes, as it did on main.
+Other non-container values pass through.
 
 # Arguments
 - `x`: Any parsed JSON value
@@ -477,9 +479,30 @@ function canonicalize_json(x)
         d
     elseif x isa AbstractVector
         Any[canonicalize_json(v) for v in x]
+    elseif x isa Number && !(x isa Bool)
+        canonical_json_number(x)
     else
         x
     end
+end
+
+"""
+    canonical_json_number(x::Number) -> Union{Int64,Float64}
+
+The canonical form of a JSON number for digesting, matching JSON3's parse: an integral value in the `Int64` range is that integer, whatever its spelling (`42`, `42.0`, `4.2e1`), and any other value, including an integer beyond `Int64`, is a `Float64`.
+
+# Arguments
+- `x::Number`: A parsed JSON number
+
+# Returns
+- `Union{Int64,Float64}`: The canonical value
+"""
+function canonical_json_number(x::Number)::Union{Int64,Float64}
+    if x isa Integer
+        return typemin(Int64) <= x <= typemax(Int64) ? Int64(x) : Float64(x)
+    end
+    f = Float64(x)
+    return (isfinite(f) && isinteger(f) && -2.0^63 <= f < 2.0^63) ? Int64(f) : f
 end
 
 """

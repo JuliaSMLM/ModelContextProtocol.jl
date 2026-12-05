@@ -667,3 +667,38 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
 end
+
+@testset "MRTR: a retry may re-spell a number the way JSON3 normalized it" begin
+    meta = Dict("io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities" => Dict("elicitation" => Dict()))
+    server = mcp_server(name = "respell", version = "1", tools = [
+        MCPTool(name = "ask", description = "a",
+                parameters = [ToolParameter(name = "n", type = "number", description = "n", required = true)],
+                handler = (args, ctx) -> isempty(input_responses(ctx)) ?
+                    InputRequired(Dict("q" => elicit_request("ok?"))) : TextContent(text = "done"))])
+    call(id, params) = begin
+        r = process_message(server, ServerState(), JSON.json(
+            Dict("jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params)))
+        task_local_storage(:mcp_suppress_log_notifications, false)
+        JSON.parse(r)
+    end
+    first_round = call(1, Dict("name" => "ask", "arguments" => Dict("n" => 42.0), "_meta" => meta))
+    token = first_round["result"]["requestState"]
+    retry(id, n) = call(id, Dict("name" => "ask", "arguments" => Dict("n" => n), "_meta" => meta,
+                                 "inputResponses" => Dict("q" => Dict("action" => "accept")),
+                                 "requestState" => token))
+    # 42.0 re-serialized as 42 is the same request
+    @test retry(2, 42)["result"]["resultType"] == "complete"
+    # ...but a different value is not
+    @test retry(3, 43)["error"]["code"] == -32602
+    @test retry(4, 42.5)["error"]["code"] == -32602
+
+    digest = ModelContextProtocol.canonical_json_digest
+    @test digest(Dict("n" => 42.0)) == digest(Dict("n" => 42)) == digest(Dict("n" => 4.2e1))
+    @test digest(Dict("n" => 42.5)) != digest(Dict("n" => 42))
+    @test digest(Dict("n" => [1.0, Dict("m" => 2.0)])) == digest(Dict("n" => [1, Dict("m" => 2)]))
+    # Beyond Int64 both spellings are Float64, as JSON3 read them
+    @test digest(Dict("n" => 1e20)) == digest(Dict("n" => Int128(10)^20))
+    # A boolean is not a number
+    @test digest(Dict("n" => true)) != digest(Dict("n" => 1))
+end
