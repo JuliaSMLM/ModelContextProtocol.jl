@@ -64,7 +64,8 @@ end
     @test shape(CallToolParams, Dict("name" => 5), "params") == "params.name must be a string, got number"
     @test shape(GetPromptParams, Dict("name" => "p", "arguments" => Dict("x" => 1)), "params") ==
           "params.arguments.x must be a string, got number"
-    @test shape(InitializeParams, Dict("clientInfo" => []), "params") == "params.clientInfo must be an object, got array"
+    @test shape(InitializeParams, Dict("capabilities" => Dict(), "clientInfo" => []), "params") ==
+          "params.clientInfo must be an object, got array"
     @test shape(InitializeParams, Dict("capabilities" => Dict("roots" => Dict("listChanged" => "yes"))), "params") ==
           "params.capabilities.roots.listChanged must be a boolean, got string"
     # Well-formed and null optional values pass
@@ -133,4 +134,44 @@ end
     @test json_id(-2.0^63) === typemin(Int)
     @test json_id(2.0^63) === 2.0^63
     @test json_id(Int128(typemax(Int)) + 1) === Int128(typemax(Int)) + 1
+end
+
+@testset "Required request fields must be present" begin
+    server = mcp_server(name = "required", version = "1", tools = [
+        MCPTool(name = "echo", description = "e", parameters = [], handler = args -> TextContent(text = "ran"))])
+    send(params; method = "initialize", state = ServerState()) = begin
+        r = process_message(server, state, JSON.json(
+            Dict("jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params)))
+        task_local_storage(:mcp_suppress_log_notifications, false)
+        JSON.parse(r)
+    end
+
+    # initialize needs capabilities and a clientInfo with a name and version; the constructor's defaults are for Julia callers, not for filling in a request
+    for (params, missing_field) in (
+        (Dict("protocolVersion" => "2025-11-25"), "params.capabilities"),
+        (Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict()), "params.clientInfo"),
+        (Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(), "clientInfo" => Dict()), "params.clientInfo.name"),
+        (Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(), "clientInfo" => Dict("name" => "c")), "params.clientInfo.version"),
+        (Dict("protocolVersion" => "2025-11-25", "capabilities" => nothing, "clientInfo" => Dict("name" => "c", "version" => "1")), "params.capabilities"),
+    )
+        r = send(params)
+        @test r["error"]["code"] == -32603
+        @test occursin("$missing_field is required", r["error"]["message"])
+    end
+    # A complete initialize, with optional fields left out, still succeeds
+    r = send(Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
+                  "clientInfo" => Dict("name" => "c", "version" => "1")))
+    @test haskey(r, "result")
+
+    # A required field is required on a 2026-07-28 request too, where the answer is -32602
+    meta = Dict("io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities" => Dict())
+    r = send(Dict("arguments" => Dict(), "_meta" => meta); method = "tools/call")
+    @test r["error"]["code"] == -32602
+
+    shape = ModelContextProtocol.json_shape_error
+    @test shape(CallToolParams, Dict("arguments" => Dict()), "params") == "params.name is required"
+    @test shape(CallToolParams, Dict("name" => "echo"), "params") === nothing  # arguments is optional
+    @test shape(ModelContextProtocol.CompleteParams, Dict("ref" => Dict("type" => "ref/prompt"), "argument" => Dict("name" => "a")), "params") ==
+          "params.argument.value is required"
 end

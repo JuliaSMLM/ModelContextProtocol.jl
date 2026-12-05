@@ -56,8 +56,9 @@ json_kind(x)::String = x isa AbstractDict ? "object" : x isa AbstractVector ? "a
     json_shape_error(T::Type, x, path::String) -> Union{String,Nothing}
 
 Check that the parsed JSON value `x` has the shape the field type `T` needs: an object for a dictionary or a struct, an array for a vector, a string, a number or a boolean, recursing into nested values.
-JSON.jl's typed construction is lenient where StructTypes was strict (it builds an empty `Dict` from `[]`), so a request is checked before it is constructed, and a malformed one is refused instead of running a handler.
-A field that is absent is not checked here.
+A struct field whose type does not admit `nothing` is required: it must be present and not null.
+JSON.jl's typed construction is lenient where StructTypes was strict (it builds an empty `Dict` from `[]`, and fills an absent field from the constructor's default), so a request is checked before it is constructed, and a malformed one is refused instead of running a handler.
+The constructor defaults remain for Julia callers.
 
 # Arguments
 - `T::Type`: The type the value will be constructed as
@@ -102,8 +103,14 @@ function json_shape_error(@nospecialize(T::Type), @nospecialize(x), path::String
         x isa AbstractDict || return "$path must be an object, got $(json_kind(x))"
         for i in 1:fieldcount(T)
             key = String(fieldname(T, i))
-            haskey(x, key) || continue
-            err = json_shape_error(fieldtype(T, i), x[key], "$path.$key")
+            FT = fieldtype(T, i)
+            value = get(x, key, nothing)
+            if value === nothing
+                # Absent or null: allowed only where the field may hold nothing, as StructTypes required
+                Nothing <: FT || return "$path.$key is required"
+                continue
+            end
+            err = json_shape_error(FT, value, "$path.$key")
             err === nothing || return err
         end
     end
