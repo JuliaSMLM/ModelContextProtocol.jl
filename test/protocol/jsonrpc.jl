@@ -71,3 +71,33 @@ end
     @test shape(CallToolParams, Dict("name" => "echo", "arguments" => Dict("a" => [1, 2])), "params") === nothing
     @test shape(CallToolParams, Dict("name" => "echo", "arguments" => nothing), "params") === nothing
 end
+
+@testset "A string that is not valid UTF-8 is refused" begin
+    runs = Ref(0)
+    server = mcp_server(name = "utf8", version = "1", tools = [
+        MCPTool(name = "echo", description = "e",
+                parameters = [ToolParameter(name = "s", type = "string", description = "s", required = true)],
+                handler = args -> (runs[] += 1; TextContent(text = args["s"])))])
+    state = ServerState()
+    send(text) = (r = process_message(server, state, text); task_local_storage(:mcp_suppress_log_notifications, false); r)
+    send("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}""")
+
+    # An unpaired surrogate escape decodes to invalid UTF-8: refused with a valid response that keeps the id, and the tool never runs
+    for escape in ("\\uD800", "\\uDC00")
+        r = send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{"s":"$escape"}}}""")
+        @test isvalid(r)
+        parsed = JSON.parse(r)
+        @test parsed["id"] == 2
+        @test parsed["error"]["code"] == -32603
+        @test occursin("params.arguments.s is not valid UTF-8", parsed["error"]["message"])
+    end
+    # ...in a key too, which is not echoed into the message
+    r = send("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"\\uD800":"x"}}}""")
+    @test isvalid(r) && JSON.parse(r)["error"]["code"] == -32603
+    @test runs[] == 0
+
+    # A paired escape is a valid character and round-trips
+    r = JSON.parse(send("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"s":"\\ud83d\\ude00"}}}"""))
+    @test r["result"]["content"][1]["text"] == "😀"
+    @test runs[] == 1
+end

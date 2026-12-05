@@ -111,6 +111,40 @@ function json_shape_error(@nospecialize(T::Type), @nospecialize(x), path::String
 end
 
 """
+    invalid_utf8_path(x, path::String="") -> Union{String,Nothing}
+
+Find a string in a parsed JSON value that is not valid UTF-8.
+JSON.jl decodes an unpaired surrogate escape such as `"\\uD800"` into such a string, where JSON3 refused it.
+Left in, it reaches handlers and makes the response invalid UTF-8.
+
+# Arguments
+- `x`: A value produced by `JSON.parse`
+- `path::String`: The location of `x`, for the description
+
+# Returns
+- `Union{String,Nothing}`: Where the first invalid string is, or `nothing` when every string is valid
+"""
+function invalid_utf8_path(@nospecialize(x), path::String = "")::Union{String,Nothing}
+    if x isa AbstractString
+        return isvalid(x) ? nothing : (isempty(path) ? "the message" : path)
+    elseif x isa AbstractDict
+        for (k, v) in x
+            key = String(k)
+            # The key is not echoed into the description: an invalid string must not reach the response
+            isvalid(key) || return isempty(path) ? "a top-level key" : "a key in $path"
+            found = invalid_utf8_path(v, isempty(path) ? key : "$path.$key")
+            found === nothing || return found
+        end
+    elseif x isa AbstractVector
+        for (i, v) in enumerate(x)
+            found = invalid_utf8_path(v, "$path[$i]")
+            found === nothing || return found
+        end
+    end
+    return nothing
+end
+
+"""
     construct_params(T::Type, params) -> T
 
 Construct request params of type `T` from the parsed JSON object `params`, after checking its shape.
@@ -195,6 +229,19 @@ function parse_message(json::String)::MCPMessage
         )
     end
     
+    # A string that is not valid UTF-8 (from an unpaired surrogate escape) is refused before any handler sees it, with the id kept when the id itself is usable.
+    bad_string = invalid_utf8_path(raw)
+    if bad_string !== nothing
+        raw_id = get(raw, "id", nothing)
+        return JSONRPCError(
+            id = (raw_id isa Int || (raw_id isa String && isvalid(raw_id))) ? raw_id : nothing,
+            error = ErrorInfo(
+                code = ErrorCodes.INTERNAL_ERROR,
+                message = "Error parsing message: $(bad_string) is not valid UTF-8 (an unpaired surrogate escape)"
+            )
+        )
+    end
+
     # Validate basic JSON-RPC structure
     if !haskey(raw, :jsonrpc) || raw.jsonrpc != "2.0"
         return JSONRPCError(
