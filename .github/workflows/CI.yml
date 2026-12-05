@@ -47,7 +47,7 @@ jobs:
           fail_ci_if_error: false
   json-floor:
     # The lowest JSON.jl release the compat bound admits, so the floor is tested rather than assumed.
-    # JSON.jl 1.3 cannot look up a string-keyed object with a Symbol, which this package relies on.
+    # 1.9 is the first release with JSON.applyany, which WireStyle overrides to apply a provider's wire mapping.
     name: JSON.jl at its compat floor
     runs-on: ubuntu-latest
     timeout-minutes: 60

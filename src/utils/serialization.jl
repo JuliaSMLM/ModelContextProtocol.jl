@@ -148,3 +148,61 @@ end
 # Routing through `content2dict` makes the wire shape identical to the auto-wrap path.
 Base.convert(::Type{Dict{String,Any}}, content::Content) = Dict{String,Any}(content2dict(content))
 
+
+"""
+    WireStyle()
+
+The JSON.jl style for every value this package writes to the wire.
+It behaves exactly as JSON.jl's default style, except that a value supplied by a handler or provider passes through `user_wire_value` first.
+That is where a provider type's own wire mapping is applied, for example a `StructTypes.lower` method when StructTypes is loaded.
+"""
+struct WireStyle <: JSON.JSONStyle end
+
+"""
+    USER_WIRE_LOWER
+
+The lowering applied to handler- and provider-supplied values before they are written, or `nothing` for none.
+The StructTypes extension installs one that honors a type's StructTypes mapping, as JSON3 did.
+"""
+const USER_WIRE_LOWER = Ref{Any}(nothing)
+
+"""
+    user_wire_value(x) -> Any
+
+Apply the installed provider lowering to `x`, repeating until it no longer changes, or return `x` when none is installed.
+
+# Arguments
+- `x`: A value supplied by a handler or provider
+
+# Returns
+- `Any`: The value to write
+"""
+function user_wire_value(@nospecialize(x))
+    lower = USER_WIRE_LOWER[]
+    lower === nothing && return x
+    # A mapping may lower to another mapped type; the bound stops a mapping that never settles.
+    for _ in 1:16
+        y = lower(x)
+        y === x && return x
+        x = y
+    end
+    return x
+end
+
+# The writer calls applyany for a value held in an Any-typed container (Dict{String,Any}, Vector{Any}) whose type is not one JSON.jl writes natively, which is where provider values sit in tool results, structuredContent and resource data.
+# A provider value in a concretely typed container or field is written by JSON.jl's own rules; define JSON.lower for such a type to control its form.
+JSON.applyany(st::WireStyle, f, key, @nospecialize(value)) =
+    f(key, JSON.StructUtils.lower(st, user_wire_value(value)))
+
+"""
+    wire_json(x) -> String
+
+Serialize `x` for the wire with `WireStyle`, so provider values keep their own wire mapping.
+
+# Arguments
+- `x`: The value to serialize
+
+# Returns
+- `String`: The JSON text
+"""
+wire_json(x) = JSON.json(user_wire_value(x); style = WireStyle())

@@ -407,17 +407,17 @@ function serialize_message(msg::MCPMessage)::String
             end
         end
         
-        return JSON.json(dict)
+        return wire_json(dict)
         
     elseif msg isa JSONRPCResponse
-        return JSON.json(LittleDict{String,Any}(
+        return wire_json(LittleDict{String,Any}(
             "jsonrpc" => "2.0",
             "id" => msg.id,
             "result" => msg.result
         ))
         
     elseif msg isa JSONRPCError
-        return JSON.json(LittleDict{String,Any}(
+        return wire_json(LittleDict{String,Any}(
             "jsonrpc" => "2.0",
             "id" => msg.id,
             "error" => msg.error
@@ -433,7 +433,7 @@ function serialize_message(msg::MCPMessage)::String
             dict["params"] = msg.params
         end
         
-        return JSON.json(dict)
+        return wire_json(dict)
     else
         throw(ArgumentError("Unknown message type: $(typeof(msg))"))
     end

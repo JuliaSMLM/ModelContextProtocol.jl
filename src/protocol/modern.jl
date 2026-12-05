@@ -135,7 +135,7 @@ function modern_result_envelope(response::JSONRPCResponse, server::Server)::JSON
     else
         # Unknown result type: one untyped round-trip (JSON.Object keeps Int64;
         # a Dict{String,Any}-typed read would coerce numbers to Float64)
-        obj = JSON.parse(JSON.json(result))
+        obj = JSON.parse(wire_json(result))
         d = LittleDict{String,Any}()
         for (k, v) in pairs(obj)
             d[String(k)] = v

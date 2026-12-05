@@ -228,7 +228,7 @@ function normalize_read_contents(data, fallback_uri::String, fallback_mime::Stri
     else
         [LittleDict{String,Any}(
             "uri" => fallback_uri,
-            "text" => data isa AbstractString ? String(data) : JSON.json(data),
+            "text" => data isa AbstractString ? String(data) : wire_json(data),
             "mimeType" => fallback_mime
         )]
     end
@@ -297,7 +297,7 @@ documented behavior holds for the default `return_type = Vector{Content}` too.
 function convert_to_content_type(result::Any)
     # Dict -> JSON string wrapped in TextContent
     if result isa AbstractDict
-        return TextContent(type = "text", text = JSON.json(result))
+        return TextContent(type = "text", text = wire_json(result))
     end
 
     # String -> TextContent

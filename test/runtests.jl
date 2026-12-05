@@ -3,6 +3,7 @@ using ModelContextProtocol
 using JSON, URIs, DataStructures, Logging, Base64, HTTP, Dates
 using OrderedCollections: LittleDict
 import MbedTLS  # test-only: RS256 fixture signing (sign_rs256_fixture in test/auth/test_auth.jl)
+import StructTypes  # test-only: loads ModelContextProtocolStructTypesExt (test/utils/serialization.jl)
 
 # Only import internals that are actually needed for specific tests
 using ModelContextProtocol: ServerState, process_message  # For backward compat tests
