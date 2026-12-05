@@ -111,6 +111,44 @@ function json_shape_error(@nospecialize(T::Type), @nospecialize(x), path::String
 end
 
 """
+    json_id(x) -> Any
+
+Normalize a JSON-RPC id or progress token: an integral number in the `Int64` range becomes an `Int`, however it was spelled.
+JSON3 parsed `1.0` as `Int64` and JSON.jl parses it as `Float64`, so without this an id written `1.0` could not be correlated and its reply lost the id.
+Any other value is returned unchanged.
+
+# Arguments
+- `x`: An id or progress token as parsed
+
+# Returns
+- `Any`: An `Int` for an integral number in range, otherwise `x`
+"""
+function json_id(@nospecialize(x))
+    if x isa Integer && !(x isa Bool)
+        return typemin(Int) <= x <= typemax(Int) ? Int(x) : x
+    elseif x isa AbstractFloat && isfinite(x) && isinteger(x) && -2.0^63 <= x < 2.0^63
+        return Int(x)
+    end
+    return x
+end
+
+"""
+    error_reply_id(x) -> Union{RequestId,Nothing}
+
+The id to put on an error reply: the normalized id when it is a usable request id, otherwise `nothing`, so that building the reply cannot itself fail on an id of an unusable type.
+
+# Arguments
+- `x`: The id as parsed, or `nothing` when absent
+
+# Returns
+- `Union{RequestId,Nothing}`: The id for the error reply
+"""
+function error_reply_id(@nospecialize(x))::Union{RequestId,Nothing}
+    id = json_id(x)
+    return (id isa Int || (id isa String && isvalid(id))) ? id : nothing
+end
+
+"""
     invalid_utf8_path(x, path::String="") -> Union{String,Nothing}
 
 Find a string in a parsed JSON value that is not valid UTF-8.
@@ -232,9 +270,8 @@ function parse_message(json::String)::MCPMessage
     # A string that is not valid UTF-8 (from an unpaired surrogate escape) is refused before any handler sees it, with the id kept when the id itself is usable.
     bad_string = invalid_utf8_path(raw)
     if bad_string !== nothing
-        raw_id = get(raw, "id", nothing)
         return JSONRPCError(
-            id = (raw_id isa Int || (raw_id isa String && isvalid(raw_id))) ? raw_id : nothing,
+            id = error_reply_id(get(raw, "id", nothing)),
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
                 message = "Error parsing message: $(bad_string) is not valid UTF-8 (an unpaired surrogate escape)"
@@ -245,7 +282,7 @@ function parse_message(json::String)::MCPMessage
     # Validate basic JSON-RPC structure
     if !haskey(raw, :jsonrpc) || raw.jsonrpc != "2.0"
         return JSONRPCError(
-            id = get(raw, :id, nothing),
+            id = error_reply_id(get(raw, :id, nothing)),
             error = ErrorInfo(
                 code = ErrorCodes.INVALID_REQUEST,
                 message = "Invalid JSON-RPC: missing or invalid jsonrpc version"
@@ -268,7 +305,7 @@ function parse_message(json::String)::MCPMessage
             parse_error_response(raw)
         else
             JSONRPCError(
-                id = get(raw, :id, nothing),
+                id = error_reply_id(get(raw, :id, nothing)),
                 error = ErrorInfo(
                     code = ErrorCodes.INVALID_REQUEST,
                     message = "Invalid JSON-RPC message structure"
@@ -277,7 +314,7 @@ function parse_message(json::String)::MCPMessage
         end
     catch e
         JSONRPCError(
-            id = get(raw, :id, nothing),
+            id = error_reply_id(get(raw, :id, nothing)),
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
                 message = "Error parsing message: $(e)"
@@ -317,7 +354,7 @@ function parse_request(raw::JSON.Object)::Request
         meta = raw.params._meta
         if meta isa JSON.Object
             if haskey(meta, :progressToken)
-                progress_token = meta.progressToken
+                progress_token = json_id(meta.progressToken)
             end
             if haskey(meta, Symbol(META_PROTOCOL_VERSION))
                 v = meta[Symbol(META_PROTOCOL_VERSION)]
@@ -396,7 +433,7 @@ function parse_request(raw::JSON.Object)::Request
     end
 
     JSONRPCRequest(
-        id = raw.id,
+        id = json_id(raw.id),
         method = method,
         params = typed_params,
         meta = RequestMeta(
@@ -470,14 +507,14 @@ Parse a successful JSON-RPC response object into a typed Response struct.
 - `Response`: A JSONRPCResponse with properly typed result if possible, or JSONRPCError if parsing fails
 """
 function parse_success_response(raw::JSON.Object)::Response
-    result_type = get_result_type(raw.id)
+    result_type = get_result_type(json_id(raw.id))
     
     typed_result = if result_type !== nothing
         try
             JSON.parse(JSON.json(raw.result), result_type)
         catch e
             return JSONRPCError(
-                id = raw.id,
+                id = json_id(raw.id),
                 error = ErrorInfo(
                     code = ErrorCodes.INTERNAL_ERROR,
                     message = "Failed to parse result: $(e)"
@@ -489,7 +526,7 @@ function parse_success_response(raw::JSON.Object)::Response
     end
     
     JSONRPCResponse(
-        id = raw.id,
+        id = json_id(raw.id),
         result = typed_result
     )
 end
@@ -507,7 +544,7 @@ Parse a JSON-RPC error response object into a typed Response struct.
 """
 function parse_error_response(raw::JSON.Object)::Response
     JSONRPCError(
-        id = raw.id,
+        id = json_id(raw.id),
         error = JSON.parse(JSON.json(raw.error), ErrorInfo)
     )
 end

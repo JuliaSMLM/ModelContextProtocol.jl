@@ -101,3 +101,36 @@ end
     @test r["result"]["content"][1]["text"] == "😀"
     @test runs[] == 1
 end
+
+@testset "An id or progress token written as an integral decimal keeps its correlation" begin
+    seen = Ref{Any}(:unset)
+    server = mcp_server(name = "ids", version = "1", tools = [
+        MCPTool(name = "tok", description = "t", parameters = [],
+                handler = (args, ctx) -> (seen[] = ctx.progress_token; TextContent(text = "ok")))])
+    state = ServerState()
+    send(text) = (r = process_message(server, state, text); task_local_storage(:mcp_suppress_log_notifications, false); JSON.parse(r))
+    send("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}""")
+
+    # JSON3 parsed 1.0 as Int64; the id is normalized the same way, so the reply correlates
+    for spelling in ("1.0", "1e0", "10E-1")
+        r = send("""{"jsonrpc":"2.0","id":$spelling,"method":"ping"}""")
+        @test r["id"] === 1
+        @test haskey(r, "result")
+    end
+    # ...and so is a progress token
+    r = send("""{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"tok","arguments":{},"_meta":{"progressToken":1.0}}}""")
+    @test haskey(r, "result")
+    @test seen[] === 1
+
+    # An id that is no usable request id still gets a well-formed error reply, with a null id
+    r = send("""{"jsonrpc":"2.0","id":1.5,"method":"ping"}""")
+    @test haskey(r, "error") && r["id"] === nothing
+
+    json_id = ModelContextProtocol.json_id
+    @test json_id(42.0) === 42 && json_id(-0.0) === 0 && json_id(42) === 42
+    @test json_id(1.5) === 1.5 && json_id("7") == "7" && json_id(true) === true
+    # The Int64 range is exact at its edge, for floats and for wider integers alike
+    @test json_id(-2.0^63) === typemin(Int)
+    @test json_id(2.0^63) === 2.0^63
+    @test json_id(Int128(typemax(Int)) + 1) === Int128(typemax(Int)) + 1
+end

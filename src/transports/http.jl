@@ -1136,7 +1136,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # header, which would otherwise be a header-injection vector.
         is_discover = parsed_msg !== nothing && get(parsed_msg, "method", "") == "server/discover"
         if (claims_modern || is_discover) && !is_notification && parsed_msg !== nothing
-            req_id = get(parsed_msg, "id", nothing)
+            req_id = json_id(get(parsed_msg, "id", nothing))
             failure = nothing  # (code, message, data)
             if !is_modern
                 # The headers claim a modern era (or the method is modern-only) but
@@ -1193,7 +1193,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     "code" => ErrorCodes.INVALID_REQUEST,
                     "message" => "subscriptions/listen requires an Accept header including text/event-stream"
                 ),
-                "id" => get(parsed_msg, "id", nothing)
+                "id" => json_id(get(parsed_msg, "id", nothing))
             ))
             HTTP.setstatus(stream, 400)
             HTTP.setheader(stream, "Content-Type" => "application/json")
