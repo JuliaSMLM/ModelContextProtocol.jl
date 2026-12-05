@@ -1357,12 +1357,13 @@ function param_header_violation(annotated::Vector{Tuple{Vector{String},String}},
             decoded == String(value)
         elseif value isa Bool
             decoded == string(value)
-        elseif value isa Integer
+        elseif is_integral
             # EXACT integer comparison through the full JSON number grammar:
             # the mirror may legitimately arrive in decimal or exponent form
             # (42.0, 1e3) — but the comparison must stay exact (a Float64 round-trip would
             # collapse distinct values, and tryparse(Float64, "0x10") accepts
             # hex). _json_integer_value evaluates the token exactly.
+            # An integral FLOAT takes this branch too: JSON.jl parses a body token written 42.0 as Float64, and comparing it through Float64 would accept a header such as 42.000000000000001 that a gateway reads as another value.
             parsed = _json_integer_value(decoded)
             parsed !== nothing && parsed == BigInt(value)
         elseif value isa AbstractFloat

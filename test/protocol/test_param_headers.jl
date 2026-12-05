@@ -315,11 +315,15 @@ _ph_b64(s) = Base64.base64encode(s)
         @test _ph_call(server, state, "routed", max_safe;
                        headers = hdr("9007199254740990"), id = 3)["error"]["code"] == -32020
 
-        # JSON normalizes integral tokens (42.0, 1e3) to Int64 — every JSON
-        # spelling of the same integer is a valid mirror, compared exactly
+        # An integral body value (42, or 42.0 and 1e3, which JSON.jl parses as Float64) accepts every JSON spelling of the same integer as its mirror, and the comparison is exact
         for (body, goods, bads) in (
-            (Dict{String,Any}(base..., "level" => 42.0), ("42", "42.0", "4.2e1"), ("42.5", "43")),
-            (Dict{String,Any}(base..., "level" => 1e3), ("1e3", "1000", "1.0e3"), ("1e4",)),
+            # Near-misses beyond Float64 precision must be rejected: a gateway that routes or authorizes on the header reads them as other values
+            (Dict{String,Any}(base..., "level" => 42.0), ("42", "42.0", "4.2e1"),
+             ("42.5", "43", "42.000000000000001", "41.9999999999999999")),
+            (Dict{String,Any}(base..., "level" => 42), ("42", "42.0", "4.2e1"),
+             ("42.000000000000001", "41.9999999999999999")),
+            (Dict{String,Any}(base..., "level" => 1e3), ("1e3", "1000", "1.0e3"),
+             ("1e4", "1000.0000000000001")),
             (Dict{String,Any}(base..., "level" => -0.0), ("-0.0", "0"), ()),
         )
             for g in goods
