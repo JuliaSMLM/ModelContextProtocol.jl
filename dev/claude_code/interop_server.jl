@@ -90,11 +90,20 @@ tools = [
         end),
 ]
 
+# A skill served through the Skills extension: a host that supports it lists the
+# skill as `interop:probe-skill` and, on loading it, verifies SKILL.md against the
+# manifest this package computed.
+probe_skill = MCPSkill(
+    path = joinpath(@__DIR__, "skills", "probe-skill"),
+    description = "Check that a skill served by ModelContextProtocol.jl loads. Use when asked to run the probe skill.",
+)
+
 server = mcp_server(
     name = "interop-probe",
     version = "0.1.0",
     description = "Probe server for checking a real client against ModelContextProtocol.jl",
     tools = tools,
+    skills = probe_skill,
 )
 
 if length(ARGS) >= 1 && ARGS[1] == "http"

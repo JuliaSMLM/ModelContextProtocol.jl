@@ -174,6 +174,7 @@ end
              tools::Union{Vector{MCPTool},MCPTool,Nothing}=nothing,
              resources::Union{Vector{MCPResource},MCPResource,Nothing}=nothing,
              prompts::Union{Vector{MCPPrompt},MCPPrompt,Nothing}=nothing,
+             skills::Union{Vector{MCPSkill},MCPSkill,Nothing}=nothing,
              description::String="",
              instructions::String="",
              capabilities::Vector{Capability}=default_capabilities(),
@@ -191,6 +192,8 @@ Primary entry point for creating and configuring a Model Context Protocol (MCP) 
 - `resource_templates`: Parameterized resource families (RFC 6570 `{var}` URI templates
   with a provider; advertised via `resources/templates/list`)
 - `prompts`: Predefined prompts for the model
+- `skills`: Agent Skills to serve (Skills extension, `io.modelcontextprotocol/skills`);
+  see [`MCPSkill`](@ref)
 - `description::String`: Optional server description
 - `instructions::String`: Optional natural-language guidance for LLM clients on using
   this server (returned by legacy `initialize` and modern `server/discover`)
@@ -232,6 +235,7 @@ function mcp_server(;
     resources::Union{Vector{MCPResource}, MCPResource, Nothing} = nothing,
     resource_templates::Union{Vector{ResourceTemplate}, ResourceTemplate, Nothing} = nothing,
     prompts::Union{Vector{MCPPrompt}, MCPPrompt, Nothing} = nothing,
+    skills::Union{Vector{MCPSkill}, MCPSkill, Nothing} = nothing,
     description::String = "",
     instructions::String = "",
     capabilities::Vector{Capability} = default_capabilities(),
@@ -274,6 +278,11 @@ function mcp_server(;
                 resource_templates isa Vector ? resource_templates : [resource_templates])
     end
     
+    # Register skills if provided
+    if !isnothing(skills)
+        foreach(s -> register!(server, s), skills isa Vector ? skills : [skills])
+    end
+
     # Register prompts if provided
     if !isnothing(prompts)
         foreach(p -> register!(server, p), prompts isa Vector ? prompts : [prompts])

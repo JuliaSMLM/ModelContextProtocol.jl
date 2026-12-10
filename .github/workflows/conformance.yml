@@ -111,6 +111,16 @@ jobs:
           want_line "Passed: 10/10, 0 failed, 0 warnings" "custom-header validation regressed"
           echo "::endgroup::"
 
+          # Skills extension (SEP-2640). The scenarios are registered as pending
+          # upstream, so the requirement set does not run them yet.
+          for s in "sep-2640-skills-enumeration 32" "sep-2640-skills-manifest 6" "sep-2640-skills-directory 7"; do
+            set -- $s
+            echo "::group::$1"
+            run 0 --scenario "$1"
+            want_line "Passed: $2/$2, 0 failed, 0 warnings" "$1 regressed"
+            echo "::endgroup::"
+          done
+
           exit $fail
 
       - name: Stop the fixture server

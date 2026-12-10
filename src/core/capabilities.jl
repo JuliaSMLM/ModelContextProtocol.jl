@@ -253,7 +253,7 @@ function create_init_response(server::Server, protocol_version::String)::Initial
             "name" => server.config.name,
             "version" => server.config.version
         ),
-        capabilities = capabilities_to_protocol(server.config.capabilities, server),
+        capabilities = capabilities_to_protocol(server_capabilities(server), server),
         protocolVersion = protocol_version,
         instructions = server.config.instructions
     )

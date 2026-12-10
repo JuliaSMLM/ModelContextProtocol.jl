@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Skills extension** (`io.modelcontextprotocol/skills`, SEP-2640, Beta): serve
+  [Agent Skills](https://agentskills.io/) with `MCPSkill` and `mcp_server(skills = ...)`
+  or `register!`. A skill is built from a folder (`path`) or in memory (`body`,
+  `files`) as a snapshot: every file's size and SHA-256 digest come from the bytes
+  served, and the `SKILL.md` frontmatter header is written by the package from the
+  same values `skills/list` reports, because hosts compare the two and refuse a
+  skill where they differ. (The header reads back equal in the YAML parsers it was
+  tried with, and Claude Code 2.1.341 loaded a skill with a plain header served this
+  way; headers with unusual values have not been tried in Claude Code, and the
+  frontmatter keys `<<` and `__proto__`, which such a parser may not read as
+  ordinary keys, are refused.) Serves `skills/list`, `skills/get` and
+  `resources/directory/read` (`directoryRead: true`), and skill files through
+  `resources/read`, in both eras; the extension is advertised in `server/discover`
+  and in legacy `initialize` once a skill is registered, together with the
+  `resources` capability. Everything under a skill's URI belongs to its snapshot,
+  in any equivalent spelling of that URI (an uppercase authority, a percent-escaped
+  letter, `.` and `..` segments): nested skills, and resources or templates
+  registered there, are refused. While a skill is registered, a `skill` URI that
+  has no such comparable form (userinfo, a port, a query, a fragment, a malformed
+  escape) is neither registered nor served. On POSIX systems a skill folder is read
+  through open directory handles without following links, so a file or folder
+  inside it that is changed during the read cannot lead the read outside (the path
+  to the skill folder itself is trusted as given). The conformance suite's three Skills
+  scenarios run in CI.
 - **URL-mode elicitation**: `elicit_url_request(message, url)` builds an
   `elicitation/create` input request with `mode: "url"`, for interactions that must
   not pass through the client (credentials, payments, third-party authorization).
@@ -46,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   params are a dictionary and a present elicitation mode is `"form"` or `"url"`.
   What a handler returns is checked and sent as one snapshot of plain JSON data,
   so the capability check and the wire form cannot differ.
+- A request whose `_meta` carries `io.modelcontextprotocol/protocolVersion` with a
+  value that is not a string (a number, `null`) gets `-32602`. Before, such a value
+  was read as "no version", so the request was handed to a legacy session and
+  answered under the earlier revision's rules. Over HTTP the answer is a 400 given
+  before any session is checked or created, and a notification with such a marker
+  is acknowledged and dropped.
 - A form request's `requestedSchema` must be an object schema: `"type" => "object"`,
   and `properties`, when present, a dictionary. The spec requires it and clients
   reject anything else; `elicit_request` now throws `ArgumentError` for a schema
@@ -61,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the frozen `--requirements 2026-07-28` set, which passes in full (196 checks). The
   fixture server gained the suite's MRTR (`input-required-result-*`) and JSON Schema
   2020-12 fixtures, so those scenarios are measured for the first time.
+- The precompile workload now covers the 2026-07-28 request path (`server/discover`,
+  the list methods, `tools/call`, `skills/list`, a skill file read) and the building
+  of a skill, from a folder and in memory. Before, a fresh server compiled these at
+  its first use: building one skill took about 2 s. A client that probes a stdio
+  server with `server/discover` and falls back to the legacy handshake when the
+  answer is slow (Claude Code does) then connected without skills.
 
 ## [0.7.0] - 2026-08-09
 

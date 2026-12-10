@@ -24,6 +24,12 @@ Represent a running MCP server instance that manages resources, tools, and promp
   SEP-2243 mirror tables — derived from the normalized schema by
   `validate_tool_headers` and persisted by `register!`, read by the
   `handle_modern_request` preflight
+- `skill_catalog::SkillCatalog`: The Skills extension's published state (skills and
+  their files). Replaced whole by registration and read once per request with
+  `ModelContextProtocol.skill_catalog(server)`; a non-empty catalog turns the
+  extension on
+- `skills_lock::ReentrantLock`: Serializes the registration of skills, resources and
+  resource templates, which share one URI space
 
 # Constructor
 - `Server(config::ServerConfig; transport=nothing)`: Creates a new server with the specified configuration
@@ -45,6 +51,8 @@ mutable struct Server
     tool_header_paths::Dict{String,Vector{Tuple{Vector{String},String}}}  # per-tool SEP-2243 mirror tables (validate_tool_headers, persisted by register!)
     legacy_state::Union{ServerState,Nothing}  # the running loop's session state (set by start!, retired on loop exit) — how notify_* reach the legacy session's wire_subscriptions
     subscriptions_lock::ReentrantLock  # guards `subscriptions` (subscribe!/unsubscribe! vs notify_resource_updated snapshots, cross-task)
+    @atomic skill_catalog::SkillCatalog  # the Skills extension's published state; replaced whole, read with skill_catalog(server)
+    skills_lock::ReentrantLock  # serializes registration of skills, resources and resource templates (they share one URI space)
 
     function Server(config::ServerConfig; transport::Union{Transport,Nothing}=nothing,
                     mrtr_state_key::Union{Vector{UInt8},Nothing}=nothing)
@@ -70,9 +78,53 @@ mutable struct Server
             nothing,
             Dict{String,Vector{Tuple{Vector{String},String}}}(),
             nothing,
+            ReentrantLock(),
+            SkillCatalog(),
             ReentrantLock()
         )
     end
+end
+
+"""
+    skill_catalog(server::Server) -> SkillCatalog
+
+The Skills extension's published state. A request reads it once and works from
+that value, so it sees one registration state throughout.
+
+# Arguments
+- `server::Server`: The server
+
+# Returns
+- `SkillCatalog`: The current catalog
+"""
+skill_catalog(server::Server)::SkillCatalog = @atomic server.skill_catalog
+
+"""
+    server_capabilities(server::Server, catalog::SkillCatalog=skill_catalog(server)) -> Vector{Capability}
+
+The capabilities the server has in effect: those it was configured with, and the
+resources capability whenever a skill is registered, because the Skills extension
+is served through Resources. The second part is derived from the published
+catalog on each call. Registering a skill therefore changes nothing in the
+server's configuration, and a request running during a registration reads either
+the state before it or the state after it.
+
+A caller that also reports whether the extension is on passes the catalog it read
+for that, so both answers come from one registration state.
+
+# Arguments
+- `server::Server`: The server
+- `catalog::SkillCatalog`: The catalog to derive from
+
+# Returns
+- `Vector{Capability}`: The capabilities to advertise and to gate methods on
+"""
+function server_capabilities(server::Server,
+                             catalog::SkillCatalog = skill_catalog(server))::Vector{Capability}
+    configured = server.config.capabilities
+    (isempty(catalog.skills) || any(c -> c isa ResourceCapability, configured)) &&
+        return configured
+    Capability[configured..., ResourceCapability()]
 end
 
 # Pretty printing

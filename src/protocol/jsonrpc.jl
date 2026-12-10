@@ -5,6 +5,9 @@ const REQUEST_PARAMS_MAP = Dict{String,Type}(
     "resources/list" => ListResourcesParams,
     "resources/read" => ReadResourceParams,
     "resources/templates/list" => ListResourceTemplatesParams,
+    "resources/directory/read" => ReadResourceDirectoryParams,
+    "skills/list" => ListSkillsParams,
+    "skills/get" => GetSkillParams,
     "resources/subscribe" => SubscribeParams,
     "resources/unsubscribe" => UnsubscribeParams,
     "subscriptions/listen" => SubscriptionsListenParams,
@@ -163,11 +166,12 @@ function parse_request(raw::JSON3.Object)::Request
     # send_progress) and the modern-era (2026-07-28+) per-request protocol fields.
     # A present io.modelcontextprotocol/protocolVersion STRING marks the request as
     # modern-era and routes it through handle_modern_request. All _meta values are
-    # attacker-controlled: a non-object _meta is ignored, non-string versions are
-    # treated as absent, and the capability/info objects are kept as raw parsed
-    # views (no re-encoding copy).
+    # attacker-controlled: a non-object _meta is ignored, a version that is present
+    # but not a string is recorded as such (dispatch answers -32602), and the
+    # capability/info objects are kept as raw parsed views (no re-encoding copy).
     progress_token = nothing
     protocol_version = nothing
+    has_protocol_version = false
     client_capabilities = nothing
     client_info = nothing
     log_level = nothing
@@ -179,6 +183,7 @@ function parse_request(raw::JSON3.Object)::Request
                 progress_token = meta.progressToken
             end
             if haskey(meta, Symbol(META_PROTOCOL_VERSION))
+                has_protocol_version = true
                 v = meta[Symbol(META_PROTOCOL_VERSION)]
                 v isa AbstractString && (protocol_version = String(v))
             end
@@ -223,6 +228,7 @@ function parse_request(raw::JSON3.Object)::Request
     end
 
     params_type = get_params_type(method)
+    params_invalid = false
     typed_params = if !isnothing(params_type) && haskey(raw, :params) && raw.params isa JSON3.Object
         if isempty(raw.params)
             # Construct default instance instead of nothing. A type with required
@@ -234,8 +240,11 @@ function parse_request(raw::JSON3.Object)::Request
             catch
                 nothing
             end
-        elseif protocol_version !== nothing || method == "completion/complete"
-            # Modern-era requests — and completion/complete in EITHER era, whose
+        elseif protocol_version !== nothing || has_protocol_version ||
+               method == "completion/complete" ||
+               method in ("skills/list", "skills/get", "resources/directory/read")
+            # Modern-era requests — and completion/complete and the Skills
+            # extension methods in EITHER era, whose
             # legacy dispatch has an isa guard answering -32602: typed-param
             # failures must not abort parsing with a raw exception, the era
             # handler owns validation. Other legacy methods deliberately keep the
@@ -245,6 +254,7 @@ function parse_request(raw::JSON3.Object)::Request
             try
                 StructTypes.constructfrom(params_type, raw.params)
             catch
+                params_invalid = true
                 nothing
             end
         else
@@ -252,6 +262,17 @@ function parse_request(raw::JSON3.Object)::Request
         end
     else
         nothing
+    end
+    # The Skills extension's methods: params that are present must be an object,
+    # and a present cursor a string (the wire type is an optional string, so an
+    # explicit null is not "no cursor"). Recorded so that dispatch answers -32602
+    # instead of treating unreadable params as absent
+    if method in ("skills/list", "skills/get", "resources/directory/read") && haskey(raw, :params)
+        if !(raw.params isa JSON3.Object) ||
+           (haskey(raw.params, :cursor) && !(raw.params[:cursor] isa AbstractString))
+            typed_params = nothing
+            params_invalid = true
+        end
     end
 
     JSONRPCRequest(
@@ -261,6 +282,7 @@ function parse_request(raw::JSON3.Object)::Request
         meta = RequestMeta(
             progress_token = progress_token,
             protocol_version = protocol_version,
+            has_protocol_version = has_protocol_version,
             client_capabilities = client_capabilities,
             client_info = client_info,
             log_level = log_level,
@@ -269,7 +291,8 @@ function parse_request(raw::JSON3.Object)::Request
             request_state = request_state,
             has_input_responses = has_input_responses,
             has_request_state = has_request_state,
-            params_digest = params_digest
+            params_digest = params_digest,
+            params_invalid = params_invalid
         )
     )
 end
