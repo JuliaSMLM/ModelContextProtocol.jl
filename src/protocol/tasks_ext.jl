@@ -258,15 +258,16 @@ expired task still parked on client input and unwinds its waiters, so abandoned
 tasks cannot pin handler state forever. To distinguish expiry from a client
 cancel, check `task_cancelled(ctx)` — `true` only for the latter.
 
-The registered requests are frozen: each request's params are normalized into
-an owned plain-JSON snapshot at registration, so a key's content can never
-change across polls (the spec's key-stability rule) and the capability check
-binds to exactly what will be surfaced. Params must therefore be plain JSON
-data — nested dicts/vectors/tuples/sets of strings, numbers, booleans, and
-`nothing` (what `elicit_request` and friends naturally produce) — or this
-package's content types, resource contents, role constants, dates and UUIDs,
-which are stored in their wire form; anything else is rejected with an
-`ArgumentError`.
+The registered requests are frozen: each request's params are taken into an
+owned snapshot at registration, so a key's content can never change across polls
+(the spec's key-stability rule) and the capability check binds to exactly what
+will be surfaced. Plain JSON data (nested dicts/vectors/tuples/sets of strings,
+numbers, booleans, and `nothing`, what `elicit_request` and friends naturally
+produce) is copied; this package's content types, resource contents, role
+constants, dates and UUIDs are stored in their wire form; any other value JSON3
+can write (a struct, an enum) is stored as the JSON text it is written as at
+registration. A function, a number that is not finite, another package's content
+type, and a value JSON3 cannot write are rejected with an `ArgumentError`.
 
 Before detachment there is no `inputRequests` surface: a handler that needs input
 to DECIDE (e.g. whether to proceed at all) returns [`InputRequired`](@ref) for
@@ -283,19 +284,17 @@ the MRTR round on the original request instead.
 task_await_input(ctx::RequestContext, request::InputRequest) =
     first(task_await_input(ctx, InputRequest[request]))
 
-# Freeze of a JSON value: the result is an OWNED value of plain JSON data
-# sharing no mutable state with the input — containers rebuilt, strings
-# snapshotted, big numbers duplicated, a caller's struct taken once in the
-# JSON form its StructTypes mapping writes, everything else rejected. Deliberately a whitelist rather than deepcopy: Base documents
-# deepcopy passing some mutable types through by identity (e.g. Regex), and
-# custom types can specialize deepcopy_internal the same way — a closed set has
-# no such loophole. The scalar branches are equally closed: EXACT concrete
-# numeric types only (an accepted abstract Real could serialize differently on
-# every poll — a Ptr-backed isbits subtype demonstrates it), floats must be
-# finite (JSON3 rejects NaN/Inf, which would otherwise register a request no
-# tasks/get can ever serialize), and non-String strings are snapshotted through
-# OUR buffer (a custom subtype's String()/string() can return a byte-aliased
-# String). Numeric fidelity is exact (a JSON round-trip would reparse an
+# Freeze of a JSON value: the result is an OWNED value sharing no mutable state
+# with the input. Plain data is rebuilt: containers copied, strings snapshotted,
+# big numbers duplicated, this package's content types put in their wire form.
+# Any other value JSON3 can write is written once and kept as that text. Not
+# deepcopy: Base documents deepcopy passing some mutable types through by identity
+# (e.g. Regex), and custom types can specialize deepcopy_internal the same way.
+# Floats must be finite (JSON3 rejects NaN/Inf, which would otherwise register a
+# request no tasks/get can ever serialize), and non-String strings are
+# snapshotted through OUR buffer (a custom subtype's String()/string() can return
+# a byte-aliased String). Numeric fidelity is exact: the plain integer types are
+# kept as they are, and nothing is reparsed (a JSON round-trip would read an
 # integer beyond Int64, e.g. 10^30 in a schema `const`, as a lossy Float64).
 function _frozen_json(x)
     if x === nothing || x === missing || x isa Bool
@@ -332,36 +331,45 @@ function _frozen_json(x)
         # Role constants, dates and UUIDs are written as strings: take that
         # string. They hold nothing a later change could reach
         _frozen_json(read_json(JSON3.write(x)))
-    elseif _caller_struct(x)
-        # A caller's own struct, which an InputRequired has always taken, is
-        # fixed in the JSON form it has now: written once by its StructTypes
-        # mapping (the default one writes its fields), and the parsed result
-        # owned like any plain data
+    elseif x isa Union{Function,Content,ResourceContents}
+        # A function has no JSON meaning, and a content type of another package is
+        # not taken: its fields are not its wire form
+        throw(ArgumentError(
+            "input request params must be JSON data (dicts, vectors, strings, numbers, " *
+            "booleans, this package's content types, or any other value JSON3 can " *
+            "write); got $(typeof(x))"))
+    else
+        # Any other value (a caller's struct or enum, a type with a StructTypes
+        # mapping, a Pair, a VersionNumber, a matrix), which an InputRequired has
+        # always taken, is fixed in the JSON text it is written as now. The text
+        # itself is kept and sent as it is: nothing the caller holds can change it,
+        # and parsing it back would turn an integer beyond Int64 into a Float64
         json = try
             JSON3.write(x)
         catch
             throw(ArgumentError(
                 "input request params hold a $(typeof(x)) that cannot be written as JSON"))
         end
-        _frozen_json(read_json(json))
-    else
-        throw(ArgumentError(
-            "input request params must be plain JSON data (dicts, vectors, " *
-            "strings, numbers, booleans, dates, UUIDs), this package's content types, " *
-            "or structs written as JSON objects; got $(typeof(x))"))
+        FrozenJSONText(json)
     end
 end
 
-# Whether `x` is a struct a caller defined to hold data: not a type of Base or
-# Core (a Ref, a Regex: their fields are not a JSON meaning), not a function, and
-# not a content type of another package (its fields are not its wire form)
-function _caller_struct(x)::Bool
-    T = typeof(x)
-    isstructtype(T) || return false
-    x isa Union{Content,ResourceContents,Function} && return false
-    Base.moduleroot(parentmodule(T)) in (Base, Core) && return false
-    StructTypes.StructType(T) isa Union{StructTypes.DataType,StructTypes.CustomStruct}
+"""
+    FrozenJSONText(json::String)
+
+Hold the JSON text of one value inside an input request's snapshot.
+
+A value of a caller's own type is written once, when the request is handed over,
+and this text is what every later serialization of the snapshot emits.
+
+# Fields
+- `json::String`: The JSON text of the value
+"""
+struct FrozenJSONText
+    json::String
 end
+StructTypes.StructType(::Type{FrozenJSONText}) = JSON3.RawType()
+JSON3.rawbytes(x::FrozenJSONText) = codeunits(x.json)
 
 _frozen_json_key(k) = k isa String ? k : sprint(print, k)
 

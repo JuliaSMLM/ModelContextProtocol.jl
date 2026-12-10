@@ -860,23 +860,31 @@ _ext_tools() = [
         Base.GMP.MPZ.add!(bn, big(1))  # in-place: the caller's bn is now 8
         @test r4.params["n"] == 7
 
-        # Everything outside the closed plain-JSON set refuses with a clear error —
-        # including JSON3-serializable values that deepcopy passes through by
-        # identity (Regex) or that wrap arbitrary mutable state (Ref, functions),
-        # at any nesting depth
-        for bad in (identity, Ref(1), r"safe", Dict{String,Any}("nested" => Ref(1)))
+        # A function has no JSON form and is refused, at any nesting depth
+        for bad in (identity, Dict{String,Any}("nested" => identity))
             @test_throws ArgumentError ModelContextProtocol._frozen_input_request(
                 sampling_request(Dict{String,Any}("v" => bad)))
         end
+        # A value that wraps mutable state (a Ref) is taken as the JSON text it is
+        # written as when the request is fixed: changing it afterwards changes nothing
+        cell = Ref(1)
+        r5 = ModelContextProtocol._frozen_input_request(
+            sampling_request(Dict{String,Any}("v" => cell, "nested" => Dict{String,Any}("c" => cell))))
+        before = JSON3.write(r5.params)
+        cell[] = 2
+        @test JSON3.write(r5.params) == before
+        @test occursin("\"x\":1", before) && !occursin("\"x\":2", before)
 
-        # Numbers are EXACT concrete types only, and floats must be finite: a
-        # custom Real (even isbits) can serialize differently on every poll, and
-        # NaN/Inf would register a request no tasks/get can ever serialize
+        # The plain integer types are kept exactly, and floats must be finite:
+        # NaN/Inf would register a request no tasks/get can ever serialize. A
+        # number of any other type is written once, as JSON3 writes it, or
+        # refused when JSON3 cannot write it
         @test ModelContextProtocol._frozen_json(Int128(2)^100) == Int128(2)^100
-        for bad in (NaN, Inf, -Inf, Float32(NaN), big(NaN), _ExtWeirdReal(), 3//4)
+        for bad in (NaN, Inf, -Inf, Float32(NaN), big(NaN), _ExtWeirdReal())
             @test_throws ArgumentError ModelContextProtocol._frozen_input_request(
                 sampling_request(Dict{String,Any}("v" => bad)))
         end
+        @test JSON3.write(ModelContextProtocol._frozen_json(3//4)) == JSON3.write(3//4)
 
         # Non-String strings are snapshotted through our own buffer — a custom
         # subtype's String() (which could return a byte-aliased String) is never

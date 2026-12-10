@@ -15,6 +15,23 @@ struct _ReviewNotASchema
     x::Int
 end
 
+# Other kinds of value a caller may define: an enum, a type written as a string, a
+# type with no fields, a struct holding an integer beyond Int64, and a struct used
+# as a schema's `properties`
+@enum _ReviewPriority _review_low _review_high
+struct _ReviewTag
+    name::String
+end
+Base.string(t::_ReviewTag) = t.name
+ModelContextProtocol.StructTypes.StructType(::Type{_ReviewTag}) = ModelContextProtocol.StructTypes.StringType()
+struct _ReviewEmpty end
+struct _ReviewWide
+    n::Int128
+end
+struct _ReviewProperties
+    name::NamedTuple
+end
+
 # An exception that cannot be shown
 struct _ReviewUnshowable <: Exception end
 Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
@@ -61,7 +78,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
             endswith(f, ".jl") || continue
             path = joinpath(root, f)
             endswith(path, joinpath("utils", "json.jl")) && continue
-            occursin("JSON3.read(", read(path, String)) && push!(offenders, relpath(path, src))
+            occursin(r"JSON3\.read!?\(", read(path, String)) && push!(offenders, relpath(path, src))
         end
         @test isempty(offenders)
     end
@@ -86,6 +103,15 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         @test result == "Hello Good $loop end"
         @test fill("{a}", Dict("a" => "{b}", "b" => "leak")) == "{b}"
         @test fill("{?a?{a}}", Dict("a" => "{?b?x}", "b" => "1")) == "{?b?x}"
+        # A placeholder's name is read from the template and looked up: an empty
+        # name, a name that holds a closing brace, and many arguments
+        @test fill("{}", Dict("" => "empty")) == "empty"
+        @test fill("{a}b} and {a}", Dict("a}b" => "long", "a" => "short")) == "long and short"
+        many = Dict("n$i" => "v$i" for i in 1:50_000)
+        template = repeat("{n7} {none} ", 2_000)
+        elapsed = @elapsed filled = fill(template, many)
+        @test filled == repeat("v7 {none} ", 2_000)
+        @test elapsed < 5   # trying every argument at every brace is 200 million comparisons here
         # An unfinished block is ordinary text
         @test fill("{?x no end", Dict("x" => "1")) == "{?x no end"
         @test fill("{?x?open {x}", Dict("x" => "1")) == "{?x?open 1"
@@ -124,9 +150,55 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         s = sampling_request(Dict("messages" => [msg], "maxTokens" => 5))
         ir = ModelContextProtocol.frozen_input_required(InputRequired(Dict("k" => s)))
         params = ir.requests["k"].params
-        @test params["messages"][1]["role"] == "user"
-        @test params["messages"][1]["content"]["text"] == "hi"
-        @test params["messages"][1] isa AbstractDict   # owned plain data, not the struct
+        sent() = JSON3.read(codeunits(JSON3.write(params)))
+        @test sent().messages[1].role == "user"
+        @test sent().messages[1].content.text == "hi"
+        # fixed when the request is handed over: a later change to the struct is not sent
+        msg.content["text"] = "changed"
+        @test sent().messages[1].content.text == "hi"
+        msg.content["text"] = "hi"
+
+        # The other kinds of value a caller defines are sent as 0.7.0 sent them
+        kinds = sampling_request(Dict("messages" => Any[], "maxTokens" => 5, "metadata" => Dict(
+            "priority" => _review_high, "tag" => _ReviewTag("ok"), "empty" => _ReviewEmpty(),
+            "wide" => _ReviewWide(Int128(2)^70 + 1))))
+        kinds_json = JSON3.write(ModelContextProtocol._frozen_input_request(kinds).params)
+        @test kinds_json == JSON3.write(kinds.params)   # the text 0.7.0 wrote for the same values
+        @test occursin("\"priority\":\"_review_high\"", kinds_json)
+        @test occursin("\"tag\":\"ok\"", kinds_json)
+        @test occursin("1180591620717411303425", kinds_json)   # exact, not a rounded float
+
+        # So are values of Base types that 0.7.0 wrote as JSON
+        base_kinds = sampling_request(Dict("messages" => Any[], "maxTokens" => 5, "metadata" => Dict(
+            "pair" => ("a" => 1), "version" => v"1.2.3", "matrix" => [1 2; 3 4], "ratio" => 3//4)))
+        base_json = JSON3.write(ModelContextProtocol._frozen_input_request(base_kinds).params)
+        @test base_json == JSON3.write(base_kinds.params)
+        @test occursin("\"version\":\"1.2.3\"", base_json)
+        # A matrix is fixed like anything else: a later change is not sent
+        grid = [1 2; 3 4]
+        fixed = ModelContextProtocol._frozen_input_request(
+            sampling_request(Dict{String,Any}("messages" => Any[], "grid" => grid)))
+        grid[1, 1] = 99
+        @test !occursin("99", JSON3.write(fixed.params))
+
+        # A dictionary schema whose properties are a struct is an object schema too
+        by_struct = elicit_request("Who?"; requested_schema = Dict{String,Any}(
+            "type" => "object", "properties" => _ReviewProperties((type = "string",))))
+        @test JSON3.read(codeunits(JSON3.write(ModelContextProtocol._frozen_input_request(by_struct).params))
+                        ).requestedSchema.properties.name.type == "string"
+        @test_throws ArgumentError elicit_request("Who?"; requested_schema = Dict{String,Any}(
+            "type" => "object", "properties" => _ReviewNotASchema[]))
+        # A schema that cannot be written says so
+        unwritable = try
+            elicit_request("Who?"; requested_schema = (type = "object",
+                properties = (n = (type = "number", default = NaN),)))
+            nothing
+        catch e
+            e
+        end
+        @test unwritable isa ArgumentError
+        @test occursin("cannot be written as JSON", unwritable.msg)
+
         # A struct that has no JSON form is refused when the request is fixed
         bad = sampling_request(Dict("messages" => [_ReviewUnwritable(NaN)], "maxTokens" => 5))
         @test_throws ArgumentError ModelContextProtocol.frozen_input_required(InputRequired(Dict("k" => bad)))
@@ -193,5 +265,30 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         end
         @test ended == :ok
         @test status == "failed"
+
+        # Logging such an exception does not throw out of the catch block that logs it
+        logged = IOBuffer()
+        with_logger(MCPLogger(logged, Logging.Info)) do
+            @error "caught" exception = _ReviewUnshowable()
+        end
+        @test occursin("caught", String(take!(logged)))
+
+        # The same exception from a prompt handler, a resource and a completion
+        # source: each request gets its answer
+        prompt = MCPPrompt(name = "ugly-prompt", description = "throws",
+            handler = (args, ctx) -> throw(_ReviewUnshowable()))
+        resource = MCPResource(uri = "review://ugly", name = "ugly-resource", description = "throws",
+            mime_type = "text/plain", data_provider = () -> throw(_ReviewUnshowable()))
+        other = mcp_server(name = "ugly-others", version = "0.0.1", prompts = [prompt], resources = [resource])
+        other_state = ServerState()
+        process_message(other, other_state,
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
+        for (id, method, params) in ((2, "prompts/get", """{"name":"ugly-prompt"}"""),
+                                     (3, "resources/read", """{"uri":"review://ugly"}"""))
+            reply = JSON3.read(codeunits(process_message(other, other_state,
+                """{"jsonrpc":"2.0","id":$id,"method":"$method","params":$params}""")))
+            @test reply.id == id
+            @test reply.error.code == -32603
+        end
     end
 end

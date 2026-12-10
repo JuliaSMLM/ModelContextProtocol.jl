@@ -1473,7 +1473,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     "jsonrpc" => "2.0",
                     "error" => Dict(
                         "code" => -32603,
-                        "message" => "Internal error: $(e)"
+                        "message" => failure_message("Internal error", e)
                     ),
                     "id" => nothing
                 ))

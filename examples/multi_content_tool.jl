@@ -19,7 +19,9 @@ analysis_tool = MCPTool(
     ],
     handler = function (params)
         # Parse the input data
-        data = JSON3.read(params["data"])
+        # codeunits: JSON3 reads a short string that names an existing file as that
+        # file, and this string comes from the client
+        data = JSON3.read(codeunits(params["data"]))
         
         # Create a text summary
         summary = TextContent(

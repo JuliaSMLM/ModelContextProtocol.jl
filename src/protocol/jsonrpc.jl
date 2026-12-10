@@ -142,7 +142,7 @@ function parse_message(json::String)::MCPMessage
             id = get(raw, :id, nothing),
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Error parsing message: $(e)"
+                message = failure_message("Error parsing message", e)
             )
         )
     end
@@ -368,7 +368,7 @@ function parse_success_response(raw::JSON3.Object)::Response
                 id = raw.id,
                 error = ErrorInfo(
                     code = ErrorCodes.INTERNAL_ERROR,
-                    message = "Failed to parse result: $(e)"
+                    message = failure_message("Failed to parse result", e)
                 )
             )
         end

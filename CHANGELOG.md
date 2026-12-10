@@ -68,7 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   anonymous requestor. Both places now ask `is_auth_enabled`.
 - **A background task whose tool threw an exception that cannot be displayed never
   ended** (legacy tasks): building the error message threw again, outside any
-  handler. The message is now always produced and the task ends `failed`.
+  handler. The message is now always produced and the task ends `failed`. The same
+  exception from a prompt handler ended the server loop (`start!` threw, and neither
+  that request nor any later one was answered). Every reply that quotes an exception,
+  for prompts, resources, completion sources and internal errors, is now built the
+  same guarded way.
 - **HTTP transport: a rejected request no longer breaks its connection.** The 403,
   404, 405, 415 and 401 answers were sent without reading the request body, so the
   server then dropped the connection, and a client that reuses connections lost the
@@ -90,10 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check, so a URL request to a client without URL support now fails the task instead
   of being sent. A hand-built input request is validated when constructed: its
   params are a dictionary and a present elicitation mode is `"form"` or `"url"`.
-  What a handler returns is checked and sent as one snapshot of plain JSON data,
-  so the capability check and the wire form cannot differ. A value that is a
-  caller's own struct is taken into the snapshot in the JSON form it is written as,
-  as 0.7.0 sent it.
+  What a handler returns is checked and sent as one snapshot, so the capability
+  check and the wire form cannot differ. Dictionaries, vectors, strings and numbers
+  are copied; any other value JSON3 can write (a struct, an enum, a type with a
+  StructTypes mapping, a `Pair`, a `VersionNumber`, a matrix) is taken as the JSON
+  text it is written as, which is the text 0.7.0 sent. A function, a number that is
+  not finite, and another package's content type are refused.
 - A request whose `_meta` carries `io.modelcontextprotocol/protocolVersion` with a
   value that is not a string (a number, `null`) gets `-32602`. Before, such a value
   was read as "no version", so the request was handed to a legacy session and

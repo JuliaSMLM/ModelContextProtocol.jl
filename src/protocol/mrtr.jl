@@ -87,19 +87,28 @@ function _valid_form_schema(schema)::Bool
     # A schema written as something other than a dictionary (a NamedTuple, a
     # caller's own struct) is judged by the JSON object it is sent as
     if !(schema isa AbstractDict)
-        schema = try
-            read_json(JSON3.write(schema))
-        catch
-            return false
-        end
+        schema = _json_form(schema, "requestedSchema")
         schema isa AbstractDict || return false
     end
     field(name) = haskey(schema, name) ? schema[name] : get(schema, Symbol(name), nothing)
     kind = field("type")
     (kind isa Union{AbstractString,Symbol} && string(kind) == "object") || return false
-    # absent is allowed; present, it is a dictionary (an explicit null is not)
+    # absent is allowed; present, it is sent as an object (an explicit null is not)
     (haskey(schema, "properties") || haskey(schema, :properties)) || return true
-    field("properties") isa Union{AbstractDict,NamedTuple}
+    properties = field("properties")
+    properties isa Union{AbstractDict,NamedTuple} ||
+        _json_form(properties, "requestedSchema.properties") isa AbstractDict
+end
+
+# What a value is on the wire: its JSON text, parsed. A value that cannot be
+# written is an error that says so, not a schema of the wrong shape
+function _json_form(value, name::String)
+    json = try
+        JSON3.write(value)
+    catch
+        throw(ArgumentError("`$name` holds a value that cannot be written as JSON (a $(nameof(typeof(value))))"))
+    end
+    read_json(json)
 end
 
 # The request's own copy of its top-level params, with String keys: what the

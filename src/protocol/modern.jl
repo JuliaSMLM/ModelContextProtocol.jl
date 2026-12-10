@@ -719,7 +719,7 @@ function serve_modern(server::Server, request::Request, version::String, mrtr_st
             id = ctx.request_id,
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Internal error: $(e)"
+                message = failure_message("Internal error", e)
             )
         )
     end

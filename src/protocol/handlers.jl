@@ -523,7 +523,7 @@ function handle_list_prompts(ctx::RequestContext, params::ListPromptsParams)::Ha
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list prompts: $e"
+                message=failure_message("Failed to list prompts", e)
             )
         )
     end
@@ -549,12 +549,16 @@ template text, so a value that itself holds braces cannot add placeholders or bl
 """
 function process_template(text::AbstractString, arguments::AbstractDict{String,String})
     out = IOBuffer()
-    render_template!(out, text, arguments)
+    # Names that hold a closing brace cannot be found by reading a placeholder up to
+    # its first closing brace; they are listed once and tried one by one
+    braced_names = String[name for name in keys(arguments) if occursin('}', name)]
+    render_template!(out, text, arguments, braced_names)
     return String(take!(out))
 end
 
 """
-    render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String}) -> Nothing
+    render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String},
+                     braced_names::Vector{String}) -> Nothing
 
 Write `text` to `out` with its placeholders and conditional blocks filled from `arguments`.
 
@@ -562,11 +566,13 @@ Write `text` to `out` with its placeholders and conditional blocks filled from `
 - `out::IO`: Where the filled text goes
 - `text::AbstractString`: The template, or the content of one of its conditional blocks
 - `arguments::AbstractDict{String,String}`: The argument values by name
+- `braced_names::Vector{String}`: The argument names that hold a closing brace
 
 # Returns
 - `Nothing`
 """
-function render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String})
+function render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String},
+                          braced_names::Vector{String})
     i = firstindex(text)
     stop = lastindex(text)
     while i <= stop
@@ -575,11 +581,11 @@ function render_template!(out::IO, text::AbstractString, arguments::AbstractDict
             block = template_block_at(text, i)
             if block !== nothing
                 name, content, after = block
-                haskey(arguments, name) && render_template!(out, content, arguments)
+                haskey(arguments, name) && render_template!(out, content, arguments, braced_names)
                 i = after
                 continue
             end
-            placeholder = template_placeholder_at(text, i, arguments)
+            placeholder = template_placeholder_at(text, i, arguments, braced_names)
             if placeholder !== nothing
                 value, after = placeholder
                 print(out, value)
@@ -635,31 +641,44 @@ function template_block_at(text::AbstractString, i::Int)
 end
 
 """
-    template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String}) -> Union{Nothing,Tuple{String,Int}}
+    template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String},
+                            braced_names::Vector{String}) -> Union{Nothing,Tuple{String,Int}}
 
 Read the placeholder `{name}` at index `i` of `text` for an argument that was given.
+
+The name is read from the template, up to the next closing brace, and looked up, so
+the cost does not grow with the number of arguments a client sends.
 
 # Arguments
 - `text::AbstractString`: The template
 - `i::Int`: The index of an opening brace
 - `arguments::AbstractDict{String,String}`: The argument values by name
+- `braced_names::Vector{String}`: The argument names that hold a closing brace
 
 # Returns
 - `nothing` when the text there is not `{name}` for a given argument, else the
   argument's value and the index after the closing brace. When two argument names both
   fit, the longer one is taken
 """
-function template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String})
-    rest = SubString(text, i)
-    best = nothing
-    for (key, value) in arguments
-        token = "{" * key * "}"
-        if startswith(rest, token) && (best === nothing || ncodeunits(token) > best[2])
-            best = (value, ncodeunits(token))
+function template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String},
+                                 braced_names::Vector{String})
+    if !isempty(braced_names)
+        rest = SubString(text, i)
+        best = nothing
+        for name in braced_names
+            token = "{" * name * "}"
+            if startswith(rest, token) && (best === nothing || ncodeunits(token) > best[2])
+                best = (arguments[name], ncodeunits(token))
+            end
         end
+        best === nothing || return (best[1], i + best[2])
     end
-    best === nothing && return nothing
-    return (best[1], i + best[2])
+    closing = findnext('}', text, i)
+    closing === nothing && return nothing
+    name = SubString(text, nextind(text, i), prevind(text, closing))
+    value = get(arguments, name, nothing)
+    value === nothing && return nothing
+    return (value, nextind(text, closing))
 end
 
 """
@@ -772,7 +791,7 @@ function handle_get_prompt(ctx::RequestContext, params::GetPromptParams)::Handle
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to get prompt: $e"
+                message=failure_message("Failed to get prompt", e)
             )
         )
     end
@@ -909,7 +928,7 @@ function handle_complete(ctx::RequestContext, params::CompleteParams)::HandlerRe
     catch e
         return HandlerResult(error=ErrorInfo(
             code=ErrorCodes.INTERNAL_ERROR,
-            message="Completion source failed: $(e)"))
+            message=failure_message("Completion source failed", e)))
     end
     capped = length(all_values) > COMPLETION_MAX_VALUES ?
              all_values[1:COMPLETION_MAX_VALUES] : all_values
@@ -986,7 +1005,7 @@ function handle_list_resources(ctx::RequestContext, params::ListResourcesParams)
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list resources: $e"
+                message=failure_message("Failed to list resources", e)
             )
         )
     end
@@ -1082,7 +1101,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
                 HandlerResult(
                     error=ErrorInfo(
                         code=ErrorCodes.INTERNAL_ERROR,
-                        message="Error reading resource: $(e)"
+                        message=failure_message("Error reading resource", e)
                     )
                 )
             end
@@ -1113,7 +1132,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
         return HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Error reading resource: $(e)"
+                message=failure_message("Error reading resource", e)
             )
         )
     end
@@ -1743,6 +1762,28 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
 end
 
 """
+    failure_message(prefix::AbstractString, e) -> String
+
+Write the error message for a caller's function, or a step of the server, that threw `e`.
+
+# Arguments
+- `prefix::AbstractString`: What failed, such as `Tool execution failed`
+- `e`: The exception
+
+# Returns
+- `String`: The prefix, a colon, and the exception as Julia shows it; when showing the
+  exception itself throws, the form `safe_error_message` gives. A message is always
+  returned, so the request is answered and a background task ends
+"""
+function failure_message(prefix::AbstractString, e)::String
+    try
+        "$(prefix): $(e)"
+    catch
+        safe_error_message(String(prefix), e)
+    end
+end
+
+"""
     tool_failure_message(e) -> String
 
 Write the error message for a tool handler that threw `e`.
@@ -1751,17 +1792,9 @@ Write the error message for a tool handler that threw `e`.
 - `e`: The exception
 
 # Returns
-- `String`: `Tool execution failed: ` followed by the exception as Julia shows it; when
-  showing the exception itself throws, the form `safe_error_message` gives. A message
-  is always returned, so a background task whose handler threw always ends
+- `String`: `Tool execution failed: ` followed by the exception, as `failure_message` writes it
 """
-function tool_failure_message(e)::String
-    try
-        "Tool execution failed: $(e)"
-    catch
-        safe_error_message("Tool execution failed", e)
-    end
-end
+tool_failure_message(e)::String = failure_message("Tool execution failed", e)
 
 #= MCP Tasks (SEP-1686, experimental) — task-augmented tools/call + tasks/* methods =#
 
@@ -2146,7 +2179,7 @@ function handle_list_tools(ctx::RequestContext, params::ListToolsParams)::Handle
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list tools: $e"
+                message=failure_message("Failed to list tools", e)
             )
         )
     end
@@ -2343,7 +2376,7 @@ function handle_request(server::Server, state::ServerState, request::Request;
             id=ctx.request_id,
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Internal error: $(e)"
+                message=failure_message("Internal error", e)
             )
         )
     end
