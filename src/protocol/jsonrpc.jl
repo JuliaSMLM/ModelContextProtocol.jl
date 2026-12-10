@@ -71,13 +71,13 @@ Parse a JSON-RPC message string into the appropriate typed message object.
 """
 function parse_message(json::String)::MCPMessage
     raw = try
-        JSON3.read(json)
+        read_json(json)
     catch e
         return JSONRPCError(
             id = nothing,
             error = ErrorInfo(
                 code = ErrorCodes.PARSE_ERROR,
-                message = "Invalid JSON: $(e)"
+                message = "Invalid JSON"
             )
         )
     end
@@ -142,7 +142,7 @@ function parse_message(json::String)::MCPMessage
             id = get(raw, :id, nothing),
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Error parsing message: $(e)"
+                message = failure_message("Error parsing message", e)
             )
         )
     end
@@ -333,7 +333,7 @@ function parse_notification(raw::JSON3.Object)::Notification
         if params_type === nothing || isempty(params)
             params
         else
-            JSON3.read(JSON3.write(params), params_type)
+            read_json(JSON3.write(params), params_type)
         end
     catch e
         # Notifications can't return errors, so just use raw params
@@ -362,13 +362,13 @@ function parse_success_response(raw::JSON3.Object)::Response
     
     typed_result = if result_type !== nothing
         try
-            JSON3.read(JSON3.write(raw.result), result_type)
+            read_json(JSON3.write(raw.result), result_type)
         catch e
             return JSONRPCError(
                 id = raw.id,
                 error = ErrorInfo(
                     code = ErrorCodes.INTERNAL_ERROR,
-                    message = "Failed to parse result: $(e)"
+                    message = failure_message("Failed to parse result", e)
                 )
             )
         end
@@ -396,7 +396,7 @@ Parse a JSON-RPC error response object into a typed Response struct.
 function parse_error_response(raw::JSON3.Object)::Response
     JSONRPCError(
         id = raw.id,
-        error = JSON3.read(JSON3.write(raw.error), ErrorInfo)
+        error = read_json(JSON3.write(raw.error), ErrorInfo)
     )
 end
 

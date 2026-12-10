@@ -116,6 +116,31 @@ Logging.min_enabled_level(logger::MCPLogger) = logger.min_level
 Logging.catch_exceptions(logger::MCPLogger) = false
 
 """
+    log_value_string(value) -> String
+
+Write a value attached to a log record as text, whatever the value is.
+
+# Arguments
+- `value`: The value, such as the exception in `@error "..." exception=e`
+
+# Returns
+- `String`: `string(value)`; when that throws (an exception whose `show` throws), the
+  name of its type. Logging a caught exception must never throw out of the `catch`
+  block that logs it
+"""
+function log_value_string(value)::String
+    try
+        string(value)
+    catch
+        try
+            string("<", typeof(value), ">")
+        catch
+            "<a value that cannot be shown>"
+        end
+    end
+end
+
+"""
     format_log_notification(level, message, _module, filepath, line; kwargs...) -> (String, String)
 
 Build the wire form of a log record as an MCP `notifications/message`.
@@ -159,7 +184,7 @@ function format_log_notification(level, message, _module, filepath, line; kwargs
         )
     )
     if !isempty(kwargs)
-        log_message["params"]["data"]["metadata"]["context"] = Dict(string(k) => string(v) for (k,v) in kwargs)
+        log_message["params"]["data"]["metadata"]["context"] = Dict(string(k) => log_value_string(v) for (k,v) in kwargs)
     end
 
     buf = IOBuffer()
