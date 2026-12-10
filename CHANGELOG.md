@@ -47,6 +47,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resource-not-found errors name the missing URI in `error.data.uri` (SEP-2164).
 
 ### Fixed
+- **Components loaded from a folder** (`auto_register_dir`):
+  - A server built and started inside one function answered every call to a
+    folder-loaded tool with an internal error, although `tools/list` showed the tool:
+    its handler was defined after that function began to run, where the function
+    could not see it. The server loop now runs where such handlers are visible.
+  - A relative `auto_register_dir` was read inside this package's own folder, so in an
+    installed package nothing was found and nothing was said. It is now read from the
+    working directory (the old place is still tried when the path names no directory
+    there). A folder that does not exist, or has no `tools`, `resources` or `prompts`
+    folder, logs a warning.
+  - A component file can `include` a file beside it.
+- **What a tool handler receives and may return.** A call without an `arguments`
+  member passed the handler a `LittleDict`, so a handler written for
+  `Dict{String,Any}`, as the documentation recommends, failed; it now gets a
+  `Dict{String,Any}`. A default value is copied for each call: a handler that changed
+  a mutable default (`push!` to a vector) changed it for every later caller and in the
+  schema `tools/list` reports. A handler that returns `nothing` or `missing` gives an
+  empty content array, as documented; it was an internal error.
+- **HTTP: a POST with an empty body was never answered**, and its connection stayed
+  open until shutdown. It now gets `400` with a `-32700` error.
+- **HTTP: an `initialize` the server refused still started the session** and returned
+  its id. The id is now withdrawn when the answer is an error.
+- **A token whose `scp` claim is one string** (as Microsoft Entra writes it) made
+  authentication throw, and the client got an empty `500`. Scopes are read from
+  `scope` or `scp`, written as one string or as an array.
+- **Protected Resource Metadata for a server mounted on a path.** The URL a `401`
+  names (the resource URL followed by the well-known path) was answered `404` when the
+  resource URL or the `endpoint` had a path such as `/mcp`. The metadata is now also
+  served there, and at the RFC 9728 form (the well-known path followed by the mount).
+- **The key for multi-round state is copied.** `mcp_server(mrtr_state_key = key)` kept
+  the caller's buffer, so clearing that buffer afterwards changed the live key.
+- **`stop!` on a server that is not running returns** instead of throwing
+  `ServerError`, so a shutdown path can call it without asking first.
+- **`connect(transport)` in a program that also loads Sockets.** The package exported
+  a `connect` of its own, which made the name ambiguous beside `Sockets.connect`.
+  `connect`, `close` and `flush` for a transport are now methods of `Sockets.connect`,
+  `Base.close` and `Base.flush`. Code that called them through the package
+  (`ModelContextProtocol.close(transport)`) is unaffected.
 - **A message that was the path of a file was read from that file.** JSON3 reads a
   short string that names an existing file as that file. A request body or stdio
   line consisting of such a path was therefore parsed from the server's disk: a file

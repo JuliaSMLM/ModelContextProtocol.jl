@@ -87,7 +87,8 @@ CallToolResult
 Transport
 StdioTransport
 HttpTransport
-connect
+connect(::Transport)
+connect(::HttpTransport)
 ```
 
 ## Server Type

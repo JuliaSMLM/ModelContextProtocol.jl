@@ -1576,12 +1576,14 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
     end
 
     # Apply default values to arguments if not provided
-    args = isnothing(params.arguments) ? LittleDict{String,Any}() : copy(params.arguments)
+    args = isnothing(params.arguments) ? Dict{String,Any}() : copy(params.arguments)
 
-    # Apply defaults for parameters that have them
+    # Apply defaults for parameters that have them. Each call gets its own copy:
+    # a handler that changes a mutable default (push! to a vector) must not change
+    # it for the next caller or in the schema tools/list reports
     for param in tool.parameters
         if !isnothing(param.default) && !haskey(args, param.name)
-            args[param.name] = param.default
+            args[param.name] = deepcopy(param.default)
         end
     end
 
@@ -1706,6 +1708,12 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
         # The handler needs client input (MRTR): pass through untouched
         if result isa InputRequired
             return result
+        end
+
+        # A handler with nothing to say returns `nothing` or `missing`: an empty
+        # content array, whatever the declared return_type
+        if result === nothing || result === missing
+            return CallToolResult(content=Dict{String,Any}[], is_error=false)
         end
 
         # Apply the documented convenience conversions (Dict/String/bytes -> Content)

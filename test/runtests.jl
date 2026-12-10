@@ -62,6 +62,7 @@ Logging.handle_message(logger::CallbackLogger, level, message, args...; kwargs..
     include("protocol/test_completion.jl")
     include("protocol/test_param_headers.jl")
     include("protocol/test_review_defects.jl")
+    include("protocol/test_review_defects_2.jl")
     include("utils/serialization.jl")
     include("utils/logging.jl")
     include("transports/test_stdio.jl")

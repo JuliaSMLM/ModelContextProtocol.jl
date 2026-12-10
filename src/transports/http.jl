@@ -871,6 +871,77 @@ function respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractStri
 end
 
 """
+    is_error_response(payload::AbstractString) -> Bool
+
+Tell whether a serialized JSON-RPC response is an error response.
+
+# Arguments
+- `payload::AbstractString`: The response as it will be written
+
+# Returns
+- `Bool`: `true` when the response object has an `error` member; `false` for a result, and for text that is not a JSON object
+"""
+function is_error_response(payload::AbstractString)::Bool
+    contains(payload, "\"error\"") || return false
+    try
+        msg = read_json(payload)
+        return msg isa JSON3.Object && haskey(msg, "error")
+    catch
+        return false
+    end
+end
+
+"""
+    protected_resource_metadata_url(metadata::ProtectedResourceMetadata) -> String
+
+Give the URL a 401 names as the place to read the Protected Resource Metadata.
+
+# Arguments
+- `metadata::ProtectedResourceMetadata`: The server's metadata, whose `resource` is its public URL
+
+# Returns
+- `String`: The resource URL followed by the well-known path
+"""
+protected_resource_metadata_url(metadata::ProtectedResourceMetadata)::String =
+    String(rstrip(metadata.resource, '/')) * WELL_KNOWN_PATH
+
+"""
+    serves_resource_metadata(transport::HttpTransport, path::AbstractString) -> Bool
+
+Tell whether a GET for `path` is a request for the Protected Resource Metadata.
+
+The metadata is served at the well-known path of the host. A server mounted on a path
+(an `endpoint` of `/mcp`, or a `resource` URL that ends in `/mcp`) also serves it at
+the two places a client looks for such a server: the URL the 401 names (the mount
+followed by the well-known path) and the RFC 9728 section 3.1 form (the well-known path
+followed by the mount).
+
+# Arguments
+- `transport::HttpTransport`: The transport instance
+- `path::AbstractString`: The path of the request
+
+# Returns
+- `Bool`: `true` when the request is answered with the metadata, or with 404 when none is configured
+"""
+function serves_resource_metadata(transport::HttpTransport, path::AbstractString)::Bool
+    path == WELL_KNOWN_PATH && return true
+    mounts = String[String(rstrip(transport.endpoint, '/'))]
+    if transport.resource_metadata !== nothing
+        resource_path = try
+            String(HTTP.URI(transport.resource_metadata.resource).path)
+        catch
+            ""
+        end
+        push!(mounts, String(rstrip(resource_path, '/')))
+    end
+    for mount in mounts
+        isempty(mount) && continue
+        (path == mount * WELL_KNOWN_PATH || path == WELL_KNOWN_PATH * mount) && return true
+    end
+    return false
+end
+
+"""
     handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
 Handle incoming HTTP requests following the Streamable HTTP specification.
@@ -891,7 +962,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
     # OAuth Resource Server: serve Protected Resource Metadata discovery (RFC 9728).
     # Public endpoint — intentionally reachable without authentication.
-    if method == "GET" && path == WELL_KNOWN_PATH
+    if method == "GET" && serves_resource_metadata(transport, path)
         if !isnothing(transport.resource_metadata)
             status, body, headers = handle_well_known_request(transport.resource_metadata)
             respond_early!(stream, status, body; content_type=nothing, headers=headers)
@@ -949,7 +1020,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         auth_result = authenticate_request(transport.auth, auth_header)
         if !auth_result.success
             resource_metadata_url = if !isnothing(transport.resource_metadata)
-                "$(transport.resource_metadata.resource)/.well-known/oauth-protected-resource"
+                protected_resource_metadata_url(transport.resource_metadata)
             else
                 nothing
             end
@@ -1044,7 +1115,27 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     try
         # Read request body
         body = String(read(stream))
-        
+
+        # A body with nothing in it is answered here. The server loop skips an
+        # empty message (a blank line between stdio requests), so queued it would
+        # never get a response and its connection would stay open until shutdown
+        if all(isspace, body)
+            HTTP.setstatus(stream, 400)
+            HTTP.setheader(stream, "Content-Type" => "application/json")
+            error_response = JSON3.write(Dict(
+                "jsonrpc" => "2.0",
+                "error" => Dict(
+                    "code" => -32700,
+                    "message" => "Parse error: the request body is empty"
+                ),
+                "id" => nothing
+            ))
+            HTTP.setheader(stream, "Content-Length" => string(ncodeunits(error_response)))
+            HTTP.startwrite(stream)
+            write(stream, error_response)
+            return nothing
+        end
+
         # Classify the message per JSON-RPC shape: a request has method+id, a
         # notification has method but no id, a client RESPONSE has result/error+id
         # but no method, and anything else (e.g. `{}`) is invalid. "No id" alone is
@@ -1273,8 +1364,10 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
         # Generate session ID on initialization if not exists. Modern-era requests
         # never mint sessions (the modern transport removed them).
+        local minted_session::Union{String,Nothing} = nothing
         if is_initialize && !is_modern && isnothing(transport.session_id)
             transport.session_id = generate_session_id()
+            minted_session = transport.session_id
             @debug "Generated session ID" session_id=transport.session_id
             # Don't automatically require session - let server config decide
         end
@@ -1361,6 +1454,12 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             end
 
             if kind === :response
+                # An initialize the server refused starts no session: the id minted
+                # for it above is withdrawn before the headers are written
+                if minted_session !== nothing && is_error_response(payload) &&
+                   transport.session_id == minted_session
+                    transport.session_id = nothing
+                end
                 # Plain JSON response. Modern responses map protocol errors to HTTP
                 # statuses (404 for -32601, 400 for -32020/-32021/-32022), echo the
                 # request's own protocol version, and never carry a session header

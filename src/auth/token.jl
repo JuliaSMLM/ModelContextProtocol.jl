@@ -117,6 +117,30 @@ function decode_jwt_payload(token::String)
 end
 
 """
+    claim_scopes(claims::AbstractDict) -> Vector{String}
+
+Read the scopes a token carries from its `scope` claim, or from `scp` when it has no `scope`.
+
+Issuers write the claim two ways: one string of names separated by spaces (RFC 8693
+`scope`, and `scp` from Microsoft Entra) or an array of names (`scp` from Okta and
+others). Both are read. A claim of any other shape grants no scope.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+
+# Returns
+- `Vector{String}`: The scope names, empty when the token carries none
+"""
+function claim_scopes(claims::AbstractDict)::Vector{String}
+    key = haskey(claims, "scope") ? "scope" : haskey(claims, "scp") ? "scp" : nothing
+    key === nothing && return String[]
+    value = claims[key]
+    value isa AbstractString && return String[String(s) for s in split(value)]
+    value isa AbstractVector && return String[String(s) for s in value if s isa AbstractString]
+    return String[]
+end
+
+"""
     validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, clock_skew::Int) -> AuthResult
 
 Validate JWT claims (iss, aud, exp, nbf).
@@ -170,15 +194,7 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
 
     # Check required scopes
     if !isempty(config.required_scopes)
-        token_scopes = if haskey(claims, "scope")
-            scope = claims["scope"]
-            scope isa String ? split(scope) : String[]
-        elseif haskey(claims, "scp")
-            scp = claims["scp"]
-            scp isa Vector ? String.(scp) : String[]
-        else
-            String[]
-        end
+        token_scopes = claim_scopes(claims)
 
         for required in config.required_scopes
             if !(required in token_scopes)
@@ -192,13 +208,7 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
         subject = get(claims, "sub", "unknown"),
         provider = get(claims, "iss", "unknown"),
         username = get(claims, "preferred_username", get(claims, "name", nothing)),
-        scopes = if haskey(claims, "scope")
-            String.(split(claims["scope"]))
-        elseif haskey(claims, "scp")
-            String.(claims["scp"])
-        else
-            String[]
-        end,
+        scopes = claim_scopes(claims),
         claims = claims
     )
 
@@ -553,11 +563,7 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
             subject = get(result, "sub", get(result, "username", "unknown")),
             provider = get(result, "iss", config.issuer),
             username = get(result, "username", nothing),
-            scopes = if haskey(result, "scope")
-                String.(split(result["scope"]))
-            else
-                String[]
-            end,
+            scopes = claim_scopes(result),
             claims = result
         )
 
