@@ -179,10 +179,36 @@ using PrecompileTools: @setup_workload, @compile_workload
         """{"jsonrpc":"2.0","method":"resources/read","params":{"uri":"precompile://r"},"id":7}""",
         """{"jsonrpc":"2.0","method":"ping","id":8}""",
     ]
+    # The 2026-07-28 path. A client that probes a stdio server with `server/discover`
+    # may fall back to the legacy handshake when the first answer is slow, and skills
+    # are only offered on a 2026-07-28 connection: these requests, and building a
+    # skill, must not compile in the server's first seconds.
+    _pc_meta = """"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"pc","version":"1"}}"""
+    append!(_pc_msgs, [
+        """{"jsonrpc":"2.0","method":"server/discover","params":{$_pc_meta},"id":9}""",
+        """{"jsonrpc":"2.0","method":"tools/list","params":{$_pc_meta},"id":10}""",
+        """{"jsonrpc":"2.0","method":"tools/call","params":{"name":"echo","arguments":{"message":"hi"},$_pc_meta},"id":11}""",
+        """{"jsonrpc":"2.0","method":"prompts/list","params":{$_pc_meta},"id":12}""",
+        """{"jsonrpc":"2.0","method":"resources/list","params":{$_pc_meta},"id":13}""",
+        """{"jsonrpc":"2.0","method":"skills/list","params":{$_pc_meta},"id":14}""",
+        """{"jsonrpc":"2.0","method":"resources/read","params":{"uri":"skill://pc-skill/SKILL.md",$_pc_meta},"id":15}""",
+    ])
     @compile_workload begin
+        # One skill from a folder and one from memory: the two ways a skill is built.
+        _pc_folder_skill = mktempdir() do dir
+            root = joinpath(dir, "pc-folder-skill")
+            mkpath(joinpath(root, "reference"))
+            write(joinpath(root, "SKILL.md"), "# pc\n\nbody\n")
+            write(joinpath(root, "reference", "note.md"), "note\n")
+            MCPSkill(path = root, description = "precompile folder skill")
+        end
         _pc_server = mcp_server(
             name = "precompile", version = "1.0.0",
             tools = [_pc_tool], prompts = [_pc_prompt], resources = [_pc_resource],
+            skills = [
+                MCPSkill(name = "pc-skill", description = "precompile skill", body = "# pc\n\nbody\n"),
+                _pc_folder_skill,
+            ],
         )
         _pc_state = ServerState()
         for m in _pc_msgs

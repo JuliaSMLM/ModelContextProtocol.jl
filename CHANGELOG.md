@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   served, and the `SKILL.md` frontmatter header is written by the package from the
   same values `skills/list` reports, because hosts compare the two and refuse a
   skill where they differ. (The header reads back equal in the YAML parsers it was
-  tried with; it has not yet been tried with the parser Claude Code uses, and the
+  tried with, and Claude Code 2.1.341 loaded a skill with a plain header served this
+  way; headers with unusual values have not been tried in Claude Code, and the
   frontmatter keys `<<` and `__proto__`, which such a parser may not read as
   ordinary keys, are refused.) Serves `skills/list`, `skills/get` and
   `resources/directory/read` (`directoryRead: true`), and skill files through
@@ -90,6 +91,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the frozen `--requirements 2026-07-28` set, which passes in full (196 checks). The
   fixture server gained the suite's MRTR (`input-required-result-*`) and JSON Schema
   2020-12 fixtures, so those scenarios are measured for the first time.
+- The precompile workload now covers the 2026-07-28 request path (`server/discover`,
+  the list methods, `tools/call`, `skills/list`, a skill file read) and the building
+  of a skill, from a folder and in memory. Before, a fresh server compiled these at
+  its first use: building one skill took about 2 s. A client that probes a stdio
+  server with `server/discover` and falls back to the legacy handshake when the
+  answer is slow (Claude Code does) then connected without skills.
 
 ## [0.7.0] - 2026-08-09
 

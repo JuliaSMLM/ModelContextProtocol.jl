@@ -65,34 +65,51 @@ extensions:
 
 So Claude Code speaks the 2026-07-28 revision to this package with no configuration,
 and declares both elicitation modes. The `extensions` line is empty on a one-shot run.
-In an interactive session it should list `io.modelcontextprotocol/tasks`; that, and the
-three tools that need a person, have not been checked yet.
+In an interactive session (2.1.341) the capabilities line reads
+`elicitation, extensions, roots` and the `extensions` line lists
+`io.modelcontextprotocol/tasks`.
 
 ## Startup time decides the protocol revision
 
 Claude Code probes a stdio server with `server/discover` when it starts it. If the
 answer does not come within Claude Code's bound, it connects with the legacy
-`initialize` instead, for that session. Seen with 2.1.332: a cold start of this
-server (about 10 s, Julia compiling after a source change) was connected as
-`2025-11-25`; the next start (about 2 s) as `2026-07-28`. Claude Code's debug log
-says so ("answered the server/discover probe after its bound").
+`initialize` instead, for that session, even when the answer arrives a moment later.
+Its debug log says so ("answered the server/discover probe after its bound"), and
+then "skills/list not sent: this connection is not known to use MCP protocol version
+2026-07-28 or later".
+
+Seen with 2.1.341 on one workstation, with everything precompiled: a server that
+answered 3.9 s after it was started was connected as legacy; one that answered after
+2.1 s or 2.4 s was connected as `2026-07-28`. So the bound lies between those. The
+package's precompile workload covers the 2026-07-28 requests and the building of a
+skill for this reason: before it did, building one skill cost this server 2 s of
+compilation at every start, which alone put it past the bound.
 
 Skills and background tasks need the 2026-07-28 connection. So precompile the
-server's environment before pointing Claude Code at it, and if `era_probe` reports
-the legacy era, restart the session.
+server's environment before pointing Claude Code at it, keep the work a server does
+before `start!` short, and if `era_probe` reports the legacy era, restart the
+session. An HTTP server is already running when Claude Code connects, so it is not
+subject to this.
 
 ## Checks that need an interactive session
 
-These have not been run yet:
+Run these in `claude --mcp-config /tmp/interop-stdio.json --strict-mcp-config` (and
+the HTTP config):
 
-1. `claude --mcp-config /tmp/interop-stdio.json --strict-mcp-config`, then ask for
-   `era_probe`. The `extensions` line should list `io.modelcontextprotocol/tasks`.
-2. Ask it to call `ask_name` (a form appears), `slow_job` (the call goes to the
-   background and reports back) and `confirm_job` (a background task asks a
-   question).
+1. Ask for `era_probe`. The `extensions` line should list
+   `io.modelcontextprotocol/tasks`.
+2. Ask it to call `ask_name` (a form appears; the tool returns `Hello, <name>!`),
+   `slow_job` (the call goes to the background and reports back
+   `ran as a task: true`) and `confirm_job` (a background task asks a question and
+   returns `confirm_job: continued`).
 3. Type `/` and look for `interop:probe-skill`, or ask it to run the probe skill. It
    should answer "probe skill loaded" and the code word from
    `reference/codeword.md`.
+
+All three passed with Claude Code 2.1.341 over stdio; the skill and `era_probe` also
+over HTTP. The debug log shows "Found 1 skill via skills/list" and "Loaded MCP skill
+'probe-skill' from skill://probe-skill/SKILL.md": Claude Code read the `SKILL.md`
+header this package writes and accepted it against the listing.
 
 In a one-shot `claude -p` run with 2.1.332 the skill was not offered: Claude Code
 did not send `skills/list` at all, on a 2026-07-28 connection. Skills from MCP
