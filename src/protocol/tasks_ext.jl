@@ -283,10 +283,10 @@ the MRTR round on the original request instead.
 task_await_input(ctx::RequestContext, request::InputRequest) =
     first(task_await_input(ctx, InputRequest[request]))
 
-# Closed-world freeze of a JSON value: only plain JSON data is accepted, and
-# the result is an OWNED value sharing no mutable state with the input —
-# containers rebuilt, strings snapshotted, big numbers duplicated, everything
-# else rejected. Deliberately a whitelist rather than deepcopy: Base documents
+# Freeze of a JSON value: the result is an OWNED value of plain JSON data
+# sharing no mutable state with the input — containers rebuilt, strings
+# snapshotted, big numbers duplicated, a caller's struct taken once in the
+# JSON form its StructTypes mapping writes, everything else rejected. Deliberately a whitelist rather than deepcopy: Base documents
 # deepcopy passing some mutable types through by identity (e.g. Regex), and
 # custom types can specialize deepcopy_internal the same way — a closed set has
 # no such loophole. The scalar branches are equally closed: EXACT concrete
@@ -323,7 +323,7 @@ function _frozen_json(x)
         # A package content type (a TextContent inside a sampling message) goes
         # out in the form the package sends everywhere else: base64 data,
         # `mimeType`, no null optional fields. What it holds (annotations,
-        # `_meta`) passes through this same closed check. The types are named:
+        # `_meta`) passes through this same check. The types are named:
         # another package's subtype, with a serializer of its own, is not taken
         _frozen_json(content2dict(x))
     elseif x isa Union{TextResourceContents,BlobResourceContents}
@@ -331,12 +331,36 @@ function _frozen_json(x)
     elseif x isa Union{Role,Dates.TimeType,Base.UUID}
         # Role constants, dates and UUIDs are written as strings: take that
         # string. They hold nothing a later change could reach
-        _frozen_json(JSON3.read(JSON3.write(x)))
+        _frozen_json(read_json(JSON3.write(x)))
+    elseif _caller_struct(x)
+        # A caller's own struct, which an InputRequired has always taken, is
+        # fixed in the JSON form it has now: written once by its StructTypes
+        # mapping (the default one writes its fields), and the parsed result
+        # owned like any plain data
+        json = try
+            JSON3.write(x)
+        catch
+            throw(ArgumentError(
+                "input request params hold a $(typeof(x)) that cannot be written as JSON"))
+        end
+        _frozen_json(read_json(json))
     else
         throw(ArgumentError(
             "input request params must be plain JSON data (dicts, vectors, " *
-            "strings, numbers, booleans, dates, UUIDs) or this package's content types; got $(typeof(x))"))
+            "strings, numbers, booleans, dates, UUIDs), this package's content types, " *
+            "or structs written as JSON objects; got $(typeof(x))"))
     end
+end
+
+# Whether `x` is a struct a caller defined to hold data: not a type of Base or
+# Core (a Ref, a Regex: their fields are not a JSON meaning), not a function, and
+# not a content type of another package (its fields are not its wire form)
+function _caller_struct(x)::Bool
+    T = typeof(x)
+    isstructtype(T) || return false
+    x isa Union{Content,ResourceContents,Function} && return false
+    Base.moduleroot(parentmodule(T)) in (Base, Core) && return false
+    StructTypes.StructType(T) isa Union{StructTypes.DataType,StructTypes.CustomStruct}
 end
 
 _frozen_json_key(k) = k isa String ? k : sprint(print, k)

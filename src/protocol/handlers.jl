@@ -529,65 +529,137 @@ function handle_list_prompts(ctx::RequestContext, params::ListPromptsParams)::Ha
     end
 end
 
-function process_template(text::String, arguments::AbstractDict{String,String})
-    # Handle the text character by character to ensure proper brace matching
-    result = text
-    
-    # First, handle conditional blocks
-    while true
-        # Find the start of a conditional block
-        start_idx = findfirst("{?", result)
-        isnothing(start_idx) && break
-        
-        # Find the variable name
-        var_end_idx = findfirst("?", result[start_idx[end]+1:end])
-        isnothing(var_end_idx) && break
-        var_end_idx = var_end_idx[1] + start_idx[end]
-        var_name = result[start_idx[end]+1:var_end_idx-1]
-        
-        # Find the matching closing brace
-        content_start = var_end_idx + 1
-        brace_count = 1
-        content_end = nothing
-        
-        for i in content_start:length(result)
-            if result[i] == '{'
-                brace_count += 1
-            elseif result[i] == '}'
-                brace_count -= 1
-                if brace_count == 0
-                    content_end = i
-                    break
-                end
+"""
+    process_template(text::AbstractString, arguments::AbstractDict{String,String}) -> String
+
+Fill a prompt template with argument values in one pass over the template.
+
+`{name}` becomes the value of the argument `name`; a placeholder with no such argument
+stays as written. `{?name?content}` becomes `content` (filled the same way, nested
+blocks included) when the argument `name` was given, and nothing otherwise. Only the
+template is scanned: an argument's value is copied to the output and never read as
+template text, so a value that itself holds braces cannot add placeholders or blocks.
+
+# Arguments
+- `text::AbstractString`: The template
+- `arguments::AbstractDict{String,String}`: The argument values by name
+
+# Returns
+- `String`: The filled template
+"""
+function process_template(text::AbstractString, arguments::AbstractDict{String,String})
+    out = IOBuffer()
+    render_template!(out, text, arguments)
+    return String(take!(out))
+end
+
+"""
+    render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String}) -> Nothing
+
+Write `text` to `out` with its placeholders and conditional blocks filled from `arguments`.
+
+# Arguments
+- `out::IO`: Where the filled text goes
+- `text::AbstractString`: The template, or the content of one of its conditional blocks
+- `arguments::AbstractDict{String,String}`: The argument values by name
+
+# Returns
+- `Nothing`
+"""
+function render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String})
+    i = firstindex(text)
+    stop = lastindex(text)
+    while i <= stop
+        c = text[i]
+        if c == '{'
+            block = template_block_at(text, i)
+            if block !== nothing
+                name, content, after = block
+                haskey(arguments, name) && render_template!(out, content, arguments)
+                i = after
+                continue
+            end
+            placeholder = template_placeholder_at(text, i, arguments)
+            if placeholder !== nothing
+                value, after = placeholder
+                print(out, value)
+                i = after
+                continue
             end
         end
-        
-        isnothing(content_end) && break
-        
-        # Extract the content
-        content = result[content_start:content_end-1]
-        
-        # Process the conditional block
-        if haskey(arguments, var_name)
-            # Replace variables in the content
-            processed_content = content
-            for (key, value) in arguments
-                processed_content = replace(processed_content, "{$key}" => value)
-            end
-            # Replace the entire conditional block with the processed content
-            result = result[1:start_idx[1]-1] * processed_content * result[content_end+1:end]
-        else
-            # Remove the entire conditional block
-            result = result[1:start_idx[1]-1] * result[content_end+1:end]
-        end
+        print(out, c)
+        i = nextind(text, i)
     end
-    
-    # Finally, handle any remaining regular variables
+    return nothing
+end
+
+"""
+    template_block_at(text::AbstractString, i::Int) -> Union{Nothing,Tuple{SubString,SubString,Int}}
+
+Read the conditional block `{?name?content}` that opens at index `i` of `text`.
+
+# Arguments
+- `text::AbstractString`: The template
+- `i::Int`: The index of an opening brace
+
+# Returns
+- `nothing` when no complete block opens there (no `?` after the brace, no second `?`,
+  or no matching closing brace), else the name, the content, and the index after the
+  block's closing brace
+"""
+function template_block_at(text::AbstractString, i::Int)
+    stop = lastindex(text)
+    q = nextind(text, i)
+    (q <= stop && text[q] == '?') || return nothing
+    name_start = nextind(text, q)
+    name_end = findnext('?', text, name_start)
+    name_end === nothing && return nothing
+    content_start = nextind(text, name_end)
+    depth = 1
+    k = content_start
+    while k <= stop
+        c = text[k]
+        if c == '{'
+            depth += 1
+        elseif c == '}'
+            depth -= 1
+            if depth == 0
+                name = SubString(text, name_start, prevind(text, name_end))
+                content = SubString(text, content_start, prevind(text, k))
+                return (name, content, nextind(text, k))
+            end
+        end
+        k = nextind(text, k)
+    end
+    return nothing
+end
+
+"""
+    template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String}) -> Union{Nothing,Tuple{String,Int}}
+
+Read the placeholder `{name}` at index `i` of `text` for an argument that was given.
+
+# Arguments
+- `text::AbstractString`: The template
+- `i::Int`: The index of an opening brace
+- `arguments::AbstractDict{String,String}`: The argument values by name
+
+# Returns
+- `nothing` when the text there is not `{name}` for a given argument, else the
+  argument's value and the index after the closing brace. When two argument names both
+  fit, the longer one is taken
+"""
+function template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String})
+    rest = SubString(text, i)
+    best = nothing
     for (key, value) in arguments
-        result = replace(result, "{$key}" => value)
+        token = "{" * key * "}"
+        if startswith(rest, token) && (best === nothing || ncodeunits(token) > best[2])
+            best = (value, ncodeunits(token))
+        end
     end
-    
-    return result
+    best === nothing && return nothing
+    return (best[1], i + best[2])
 end
 
 """
@@ -1269,7 +1341,7 @@ function validate_tool_headers(tool::MCPTool)::Vector{Tuple{Vector{String},Strin
         # subschema into a proper tree, so the context-aware walk sees exactly
         # what tools/list will emit.
         normalized = try
-            JSON3.read(JSON3.write(tool.input_schema))
+            read_json(JSON3.write(tool.input_schema))
         catch
             throw(ArgumentError(
                 "tool '$(tool.name)': input_schema is not JSON-serializable"))
@@ -1665,8 +1737,29 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
     catch e
         ErrorInfo(
             code=ErrorCodes.INTERNAL_ERROR,
-            message="Tool execution failed: $(e)"
+            message=tool_failure_message(e)
         )
+    end
+end
+
+"""
+    tool_failure_message(e) -> String
+
+Write the error message for a tool handler that threw `e`.
+
+# Arguments
+- `e`: The exception
+
+# Returns
+- `String`: `Tool execution failed: ` followed by the exception as Julia shows it; when
+  showing the exception itself throws, the form `safe_error_message` gives. A message
+  is always returned, so a background task whose handler threw always ends
+"""
+function tool_failure_message(e)::String
+    try
+        "Tool execution failed: $(e)"
+    catch
+        safe_error_message("Tool execution failed", e)
     end
 end
 
@@ -1711,7 +1804,9 @@ function tasks_list_offered(server::Server)::Bool
     cap_idx = findfirst(c -> c isa TaskCapability, server.config.capabilities)
     cap_idx === nothing && return false
     server.config.capabilities[cap_idx].list || return false
-    !(server.transport isa HttpTransport && server.transport.auth === nothing)
+    # is_auth_enabled, not `auth === nothing`: disable_auth() installs an auth
+    # object under which every caller is the same anonymous requestor
+    !(server.transport isa HttpTransport && !is_auth_enabled(server.transport))
 end
 
 """
@@ -1752,7 +1847,7 @@ function spawn_task_execution!(ctx::RequestContext, tool::MCPTool, args::Abstrac
             execute_tool_call(tool, args, task_ctx)
         catch e
             # execute_tool_call catches handler errors itself; this guards the glue
-            ErrorInfo(code=ErrorCodes.INTERNAL_ERROR, message="Tool execution failed: $(e)")
+            ErrorInfo(code=ErrorCodes.INTERNAL_ERROR, message=tool_failure_message(e))
         end
         # Legacy SEP-1686 tasks have no wire shape for input_required — mid-task
         # input is a modern tasks-extension flow (task_await_input / tasks/update)

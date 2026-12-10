@@ -47,6 +47,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resource-not-found errors name the missing URI in `error.data.uri` (SEP-2164).
 
 ### Fixed
+- **A message that was the path of a file was read from that file.** JSON3 reads a
+  short string that names an existing file as that file. A request body or stdio
+  line consisting of such a path was therefore parsed from the server's disk: a file
+  holding a JSON-RPC request was executed, and for any other file the parse error
+  quoted its first bytes back to the client. Every parse in the package now hands
+  JSON3 bytes (`read_json`), which are never taken as a path, and the parse error
+  says only `Invalid JSON`. The same applied to token payloads and to the answers of
+  introspection and JWKS endpoints.
+- **A prompt argument could stop the server.** A static prompt's template was scanned
+  again after each substitution, so an argument value that held a conditional block
+  of its own (`{?x?...{x}...}`) was expanded without end, on the one loop that serves
+  every request. Text outside ASCII inside a conditional block returned an internal
+  error. The template is now filled in one pass and argument values are copied, never
+  read as template text; a value containing `{other}` is no longer filled from
+  another argument.
+- **`tasks/list` was offered on HTTP with `auth = disable_auth()`.** The list is
+  withheld where the server cannot tell requestors apart; the test was for a missing
+  auth object, and `disable_auth()` installs one under which every caller is the same
+  anonymous requestor. Both places now ask `is_auth_enabled`.
+- **A background task whose tool threw an exception that cannot be displayed never
+  ended** (legacy tasks): building the error message threw again, outside any
+  handler. The message is now always produced and the task ends `failed`.
 - **HTTP transport: a rejected request no longer breaks its connection.** The 403,
   404, 405, 415 and 401 answers were sent without reading the request body, so the
   server then dropped the connection, and a client that reuses connections lost the
@@ -69,7 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of being sent. A hand-built input request is validated when constructed: its
   params are a dictionary and a present elicitation mode is `"form"` or `"url"`.
   What a handler returns is checked and sent as one snapshot of plain JSON data,
-  so the capability check and the wire form cannot differ.
+  so the capability check and the wire form cannot differ. A value that is a
+  caller's own struct is taken into the snapshot in the JSON form it is written as,
+  as 0.7.0 sent it.
 - A request whose `_meta` carries `io.modelcontextprotocol/protocolVersion` with a
   value that is not a string (a number, `null`) gets `-32602`. Before, such a value
   was read as "no version", so the request was handed to a legacy session and
@@ -77,9 +101,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before any session is checked or created, and a notification with such a marker
   is acknowledged and dropped.
 - A form request's `requestedSchema` must be an object schema: `"type" => "object"`,
-  and `properties`, when present, a dictionary. The spec requires it and clients
+  and `properties`, when present, an object. The spec requires it and clients
   reject anything else; `elicit_request` now throws `ArgumentError` for a schema
-  without it, which 0.7.0 sent as written.
+  without it, which 0.7.0 sent as written. The schema may be written as a
+  dictionary, a NamedTuple or a struct: it is judged by the JSON object it is sent
+  as.
 - A package content value inside an input request (a `TextContent` in a sampling
   message, an `ImageContent`, resource contents) is sent in the same form as in tool
   results and prompts: base64 data, `mimeType`, the URI as a string, and no null

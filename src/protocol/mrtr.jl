@@ -80,10 +80,20 @@ struct InputRequest
 end
 
 # The wire type of a form's requestedSchema is an object schema: its type is
-# "object" and its properties, when given, are a dictionary. Keys may be Strings
+# "object" and its properties, when given, are an object. Keys may be Strings
 # or Symbols here (a frozen snapshot has Strings only)
 function _valid_form_schema(schema)::Bool
-    schema isa AbstractDict || return false
+    schema === nothing && return false
+    # A schema written as something other than a dictionary (a NamedTuple, a
+    # caller's own struct) is judged by the JSON object it is sent as
+    if !(schema isa AbstractDict)
+        schema = try
+            read_json(JSON3.write(schema))
+        catch
+            return false
+        end
+        schema isa AbstractDict || return false
+    end
     field(name) = haskey(schema, name) ? schema[name] : get(schema, Symbol(name), nothing)
     kind = field("type")
     (kind isa Union{AbstractString,Symbol} && string(kind) == "object") || return false
@@ -611,7 +621,7 @@ function verify_request_state(server::Server, token::AbstractString, method::Str
     _ct_eq(mac, hmac_sha256(server.mrtr_state_key, payload_json)) ||
         return (false, "signature mismatch")
     payload = try
-        JSON3.read(payload_json)
+        read_json(payload_json)
     catch
         return (false, "malformed token")
     end

@@ -48,6 +48,9 @@ module ModelContextProtocol
 
 using JSON3, URIs, DataStructures, OrderedCollections, Logging, Dates, StructTypes, MacroTools, Base64
 
+# 0. JSON parsing of outside text
+include("utils/json.jl")
+
 # 1. All Types (consolidated in dependency order)
 include("types.jl")
 
