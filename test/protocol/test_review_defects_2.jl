@@ -137,6 +137,9 @@ end
         @test claim_scopes(Dict{String,Any}("scope" => Any["a", "b"])) == ["a", "b"]
         @test claim_scopes(Dict{String,Any}("scp" => 7)) == String[]
         @test claim_scopes(Dict{String,Any}()) == String[]
+        # An array that holds anything but strings grants nothing, not its string part
+        @test claim_scopes(Dict{String,Any}("scope" => Any["read", 7])) == String[]
+        @test claim_scopes(Dict{String,Any}("scp" => Any["read", nothing])) == String[]
 
         # Through the validator: a string scp claim authenticates and carries its scopes
         claims = Dict{String,Any}("iss" => "https://issuer.test", "aud" => "api://review",
@@ -150,6 +153,58 @@ end
         short = ModelContextProtocol.OAuthConfig(issuer = "https://issuer.test", audience = "api://review",
                                                  required_scopes = ["admin"])
         @test !ModelContextProtocol.validate_jwt_claims(claims, short, 60).success
+
+        # A claim that names the user and is not a string is refused, not thrown on
+        open_config = ModelContextProtocol.OAuthConfig(issuer = "", audience = "")
+        for (key, value) in ("sub" => 7, "sub" => Any["a"], "iss" => Dict{String,Any}(),
+                             "preferred_username" => Any["alice"], "name" => 7)
+            bad = Dict{String,Any}("sub" => "user-1", "exp" => round(Int, time()) + 600, key => value)
+            result = ModelContextProtocol.validate_jwt_claims(bad, open_config, 60)
+            @test !result.success
+            @test result.error_code == :invalid_token
+        end
+        # A null claim is an absent one
+        nulls = Dict{String,Any}("sub" => "user-1", "exp" => round(Int, time()) + 600,
+                                 "preferred_username" => nothing, "name" => "Ann")
+        result = ModelContextProtocol.validate_jwt_claims(nulls, open_config, 60)
+        @test result.success && result.user.username == "Ann"
+    end
+
+    @testset "the metadata URL of a resource URL that has a query" begin
+        url(resource) = ModelContextProtocol.protected_resource_metadata_url(
+            ModelContextProtocol.create_protected_resource_metadata(resource, ["https://issuer.example.test"]))
+        @test url("https://h.test/mcp?tenant=1") == "https://h.test/mcp/.well-known/oauth-protected-resource?tenant=1"
+        @test url("https://h.test/mcp/") == "https://h.test/mcp/.well-known/oauth-protected-resource"
+        @test url("https://h.test") == "https://h.test/.well-known/oauth-protected-resource"
+    end
+
+    @testset "a handler defined after the calling function began to run" begin
+        # Everything happens inside one function call, so the handlers are newer
+        # than the world that function runs in
+        function late_roundtrip()
+            tool_handler = Core.eval(@__MODULE__, :(args -> TextContent(text = "late tool")))
+            provider = Core.eval(@__MODULE__, :(() -> "late resource"))
+            prompt_handler = Core.eval(@__MODULE__, :(args -> "late prompt"))
+            server = mcp_server(name = "late", version = "1",
+                tools = [MCPTool(name = "late", description = "d", parameters = [], handler = tool_handler)],
+                resources = [MCPResource(uri = "late://r", name = "r", mime_type = "text/plain",
+                                         data_provider = provider)],
+                prompts = [MCPPrompt(name = "p", description = "d", handler = prompt_handler)])
+            state = ServerState()
+            send(text) = begin
+                reply = process_message(server, state, text)
+                task_local_storage(:mcp_suppress_log_notifications, false)
+                JSON3.read(codeunits(reply))
+            end
+            send("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
+            (send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"late","arguments":{}}}"""),
+             send("""{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"late://r"}}"""),
+             send("""{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"p"}}"""))
+        end
+        tool_reply, resource_reply, prompt_reply = late_roundtrip()
+        @test tool_reply.result.content[1].text == "late tool"
+        @test resource_reply.result.contents[1].text == "late resource"
+        @test prompt_reply.result.messages[1].content.text == "late prompt"
     end
 
     @testset "HTTP: a mounted server's metadata, an empty body, a refused initialize" begin
@@ -208,9 +263,26 @@ end
             @test haskey(JSON3.read(refused.body), :error)
             @test HTTP.header(refused, "Mcp-Session-Id", "") == ""
             @test transport.session_id === nothing
+            # An initialize sent as a notification is no handshake and starts none either
+            notified = post("""{"jsonrpc":"2.0","method":"initialize","params":{}}""")
+            @test notified.status == 202
+            @test HTTP.header(notified, "Mcp-Session-Id", "") == ""
+            @test transport.session_id === nothing
             accepted = post("""{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
             @test haskey(JSON3.read(accepted.body), :result)
-            @test !isempty(HTTP.header(accepted, "Mcp-Session-Id", ""))
+            session = HTTP.header(accepted, "Mcp-Session-Id", "")
+            @test !isempty(session)
+
+            # With a session started, a refused initialize is not told its id, and the session stays
+            refused = post("""{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":7}}""")
+            @test haskey(JSON3.read(refused.body), :error)
+            @test HTTP.header(refused, "Mcp-Session-Id", "") == ""
+            notified = post("""{"jsonrpc":"2.0","method":"initialize","params":{}}""")
+            @test HTTP.header(notified, "Mcp-Session-Id", "") == ""
+            @test transport.session_id == session
+            # A later accepted initialize is given the session that exists, as before
+            again = post("""{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
+            @test HTTP.header(again, "Mcp-Session-Id", "") == session
         finally
             server.active = false
             ModelContextProtocol.close(transport)

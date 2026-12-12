@@ -871,21 +871,20 @@ function respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractStri
 end
 
 """
-    is_error_response(payload::AbstractString) -> Bool
+    is_result_response(payload::AbstractString) -> Bool
 
-Tell whether a serialized JSON-RPC response is an error response.
+Tell whether a serialized JSON-RPC response carries a result.
 
 # Arguments
 - `payload::AbstractString`: The response as it will be written
 
 # Returns
-- `Bool`: `true` when the response object has an `error` member; `false` for a result, and for text that is not a JSON object
+- `Bool`: `true` when the response object has a `result` member and no `error` member; `false` for an error response, and for text that is not a JSON object
 """
-function is_error_response(payload::AbstractString)::Bool
-    contains(payload, "\"error\"") || return false
+function is_result_response(payload::AbstractString)::Bool
     try
         msg = read_json(payload)
-        return msg isa JSON3.Object && haskey(msg, "error")
+        return msg isa JSON3.Object && haskey(msg, "result") && !haskey(msg, "error")
     catch
         return false
     end
@@ -900,10 +899,17 @@ Give the URL a 401 names as the place to read the Protected Resource Metadata.
 - `metadata::ProtectedResourceMetadata`: The server's metadata, whose `resource` is its public URL
 
 # Returns
-- `String`: The resource URL followed by the well-known path
+- `String`: The resource URL followed by the well-known path, with the resource URL's query, if it has one, kept at the end
 """
-protected_resource_metadata_url(metadata::ProtectedResourceMetadata)::String =
-    String(rstrip(metadata.resource, '/')) * WELL_KNOWN_PATH
+function protected_resource_metadata_url(metadata::ProtectedResourceMetadata)::String
+    resource = metadata.resource
+    # A query stays a query: appended to the resource URL as text, the well-known
+    # path would become part of it and the URL would name the resource itself
+    cut = findfirst(in(('?', '#')), resource)
+    base = cut === nothing ? resource : resource[1:prevind(resource, cut)]
+    query = cut === nothing || resource[cut] == '#' ? "" : first(split(resource[cut:end], '#'))
+    String(rstrip(base, '/')) * WELL_KNOWN_PATH * query
+end
 
 """
     serves_resource_metadata(transport::HttpTransport, path::AbstractString) -> Bool
@@ -1362,15 +1368,11 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             end
         end
 
-        # Generate session ID on initialization if not exists. Modern-era requests
-        # never mint sessions (the modern transport removed them).
-        local minted_session::Union{String,Nothing} = nothing
-        if is_initialize && !is_modern && isnothing(transport.session_id)
-            transport.session_id = generate_session_id()
-            minted_session = transport.session_id
-            @debug "Generated session ID" session_id=transport.session_id
-            # Don't automatically require session - let server config decide
-        end
+        # A session starts only when the server accepts an initialize: the id is
+        # generated where the successful response is written, below. Nothing is
+        # generated here, so a refused initialize, or one sent as a notification
+        # (which the server ignores), leaves no session behind.
+        legacy_initialize = is_initialize && !is_modern
 
         # For notifications, return 202 Accepted immediately. A modern-marked
         # notification is acknowledged WITHOUT the legacy session/version headers
@@ -1385,7 +1387,9 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     HTTP.setheader(stream, "MCP-Protocol-Version" => modern_version)
             else
                 HTTP.setheader(stream, "MCP-Protocol-Version" => transport.protocol_version)
-                if !isnothing(transport.session_id)
+                # An initialize sent as a notification is not a handshake: its
+                # sender is not told the id of a session another client started
+                if !isnothing(transport.session_id) && !legacy_initialize
                     HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
                 end
             end
@@ -1444,9 +1448,11 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             kind, payload = take!(response_channel)
             client_accepts_sse = accepts_sse(accept_header)  # combined Accept from above
 
-            if kind === :notification && !client_accepts_sse
+            if kind === :notification && (!client_accepts_sse || legacy_initialize)
                 # Client can't consume an SSE response; drop request-scoped
-                # notifications and answer with the bare JSON response.
+                # notifications and answer with the bare JSON response. An
+                # initialize is answered the same way: whether it starts a session
+                # is known only from its response, which must come before the headers.
                 while kind !== :response
                     @debug "Dropping request-scoped notification (client Accept lacks text/event-stream)"
                     kind, payload = take!(response_channel)
@@ -1454,11 +1460,19 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             end
 
             if kind === :response
-                # An initialize the server refused starts no session: the id minted
-                # for it above is withdrawn before the headers are written
-                if minted_session !== nothing && is_error_response(payload) &&
-                   transport.session_id == minted_session
-                    transport.session_id = nothing
+                # An initialize the server accepted starts the session, if none
+                # exists yet. One it refused starts none and is not told the id of
+                # a session another client started.
+                refused_initialize = false
+                if legacy_initialize
+                    if is_result_response(payload)
+                        if isnothing(transport.session_id)
+                            transport.session_id = generate_session_id()
+                            @debug "Generated session ID" session_id=transport.session_id
+                        end
+                    else
+                        refused_initialize = true
+                    end
                 end
                 # Plain JSON response. Modern responses map protocol errors to HTTP
                 # statuses (404 for -32601, 400 for -32020/-32021/-32022), echo the
@@ -1471,7 +1485,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     HTTP.setheader(stream, "MCP-Protocol-Version" => something(modern_version, transport.protocol_version))
                 else
                     HTTP.setheader(stream, "MCP-Protocol-Version" => transport.protocol_version)
-                    if !isnothing(transport.session_id)
+                    if !isnothing(transport.session_id) && !refused_initialize
                         HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
                     end
                 end
@@ -1495,7 +1509,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 while true
                     transport.event_counter += 1
                     write(stream, format_sse_event(payload, event="message", id=transport.event_counter))
-                    Base.flush(stream)  # NOT bare flush: that resolves to this package's flush(::Transport)
+                    Base.flush(stream)
                     last_write = time()
                     kind === :response && break
                     # Wait for the next item by POLLING, not a blocking take!: a

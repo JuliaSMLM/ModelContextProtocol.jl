@@ -137,20 +137,24 @@ function auto_register!(server::Server, dir::AbstractString)
                         # Create a new module with ModelContextProtocol already imported
                         mod = Module()
                         Core.eval(mod, :(using ModelContextProtocol))
-                        # A module made this way has no `include` or `eval` of its
-                        # own on every Julia version; a component file may use both
+                        # A module made this way does not have an `include` of its
+                        # own on every Julia version; a component file may include
+                        # a file beside it. `eval` is left as each Julia version
+                        # gives it: a component that needs it writes
+                        # `Core.eval(@__MODULE__, expression)`.
                         isdefined(mod, :include) ||
                             Core.eval(mod, :(include(path::AbstractString) = Base.include($mod, path)))
-                        isdefined(mod, :eval) ||
-                            Core.eval(mod, :(eval(expression) = Core.eval($mod, expression)))
 
                         # Include returns the last expression in the file
                         # Component files should have the tool/resource/prompt as the last expression
                         component = Base.include(mod, file)
 
-                        # Register if it's the expected type
+                        # Register if it's the expected type. Registration reads
+                        # the component (it writes a tool's schema, for one), and
+                        # what the file just defined is visible only in the newest
+                        # world.
                         if component isa type
-                            register!(server, component)
+                            Base.invokelatest(register!, server, component)
                             @info "Registered $type from $file"
                         else
                             @warn "File $file did not return a $type (got $(typeof(component)))"

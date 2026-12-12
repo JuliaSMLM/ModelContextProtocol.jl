@@ -58,6 +58,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     there). A folder that does not exist, or has no `tools`, `resources` or `prompts`
     folder, logs a warning.
   - A component file can `include` a file beside it.
+- **A handler defined after the server started** (a tool registered at the REPL beside
+  a running server, a file included later) was answered with an internal error. Tool
+  and prompt handlers, resource and template providers and completion sources are now
+  called where a later definition is visible.
 - **What a tool handler receives and may return.** A call without an `arguments`
   member passed the handler a `LittleDict`, so a handler written for
   `Dict{String,Any}`, as the documentation recommends, failed; it now gets a
@@ -68,14 +72,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HTTP: a POST with an empty body was never answered**, and its connection stayed
   open until shutdown. It now gets `400` with a `-32700` error.
 - **HTTP: an `initialize` the server refused still started the session** and returned
-  its id. The id is now withdrawn when the answer is an error.
+  its id, and so did an `initialize` sent as a notification, which the server ignores.
+  A session now starts only when the server accepts an `initialize`. A refused one, or
+  one sent as a notification, starts none and is not given the id of a session that
+  already exists.
 - **A token whose `scp` claim is one string** (as Microsoft Entra writes it) made
   authentication throw, and the client got an empty `500`. Scopes are read from
-  `scope` or `scp`, written as one string or as an array.
+  `scope` or `scp`, written as one string or as an array; an array that holds anything
+  but strings grants no scope. A token whose `sub`, `iss`, `preferred_username` or
+  `name` is not a string, and an introspection response whose `sub`, `iss` or
+  `username` is not a string or whose `active` is not `true`, is refused; these threw
+  the same way.
 - **Protected Resource Metadata for a server mounted on a path.** The URL a `401`
   names (the resource URL followed by the well-known path) was answered `404` when the
   resource URL or the `endpoint` had a path such as `/mcp`. The metadata is now also
   served there, and at the RFC 9728 form (the well-known path followed by the mount).
+  For a resource URL with a query, the URL a `401` names keeps the query at its end.
 - **The key for multi-round state is copied.** `mcp_server(mrtr_state_key = key)` kept
   the caller's buffer, so clearing that buffer afterwards changed the live key.
 - **`stop!` on a server that is not running returns** instead of throwing
@@ -85,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `connect`, `close` and `flush` for a transport are now methods of `Sockets.connect`,
   `Base.close` and `Base.flush`. Code that called them through the package
   (`ModelContextProtocol.close(transport)`) is unaffected.
+- **Documentation: the calculator examples passed the client's text to `eval`.** A
+  server copied from them let a client run any Julia code. The examples now take two
+  numbers and the name of an operation. If a tool of yours was written from the old
+  examples, change it the same way.
 - **A message that was the path of a file was read from that file.** JSON3 reads a
   short string that names an existing file as that file. A request body or stdio
   line consisting of such a path was therefore parsed from the server's disk: a file
