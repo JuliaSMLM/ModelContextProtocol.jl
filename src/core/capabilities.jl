@@ -182,7 +182,7 @@ function capabilities_to_protocol(capabilities::Vector{Capability}, server::Serv
             # Security guidance (spec): receivers that cannot identify requestors
             # should not offer tasks/list — on HTTP without auth, task metadata
             # would be exposed to any requestor. stdio is inherently single-user.
-            if server.transport isa HttpTransport && server.transport.auth === nothing
+            if server.transport isa HttpTransport && !is_auth_enabled(server.transport)
                 delete!(tasks, "list")
             end
             result["tasks"] = tasks

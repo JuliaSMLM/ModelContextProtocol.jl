@@ -695,7 +695,7 @@ function modern_error_http_status(payload::String)::Int
     if ncodeunits(payload) <= 4096
         contains(payload, "\"error\"") || return 200
         code = try
-            msg = JSON3.read(payload)
+            msg = read_json(payload)
             haskey(msg, "error") ? Int(msg.error.code) : nothing
         catch
             nothing
@@ -1062,7 +1062,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         local modern_version::Union{String,Nothing} = nothing
         local parsed_msg = nothing
         try
-            msg = JSON3.read(body)
+            msg = read_json(body)
             if msg isa JSON3.Object
                 parsed_msg = msg
                 has_method = haskey(msg, "method")
@@ -1473,7 +1473,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     "jsonrpc" => "2.0",
                     "error" => Dict(
                         "code" => -32603,
-                        "message" => "Internal error: $(e)"
+                        "message" => failure_message("Internal error", e)
                     ),
                     "id" => nothing
                 ))

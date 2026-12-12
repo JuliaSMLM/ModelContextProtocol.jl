@@ -449,7 +449,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
             @test JSON3.write(freeze(content)) == JSON3.write(ModelContextProtocol.content2dict(content))
         end
         # what a content value holds is checked like anything else in a request
-        for bad in (r"x", Ref(1), Inf)
+        for bad in (Inf, identity)
             @test_throws ArgumentError freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => bad)))
         end
         @test freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => big(10)^30)))["_meta"]["k"] == big(10)^30

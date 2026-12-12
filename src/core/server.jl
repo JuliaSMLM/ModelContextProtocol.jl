@@ -172,7 +172,7 @@ function process_message(server::Server, state::ServerState, message::String;
     catch e
         error_info = ErrorInfo(
             code = ErrorCodes.PARSE_ERROR,
-            message = "Failed to parse message: $(e)"
+            message = failure_message("Failed to parse message", e)
         )
         # Log the error
         @error "JSON-RPC error" error_code=ErrorCodes.PARSE_ERROR error_message=error_info.message
@@ -214,7 +214,7 @@ function process_message(server::Server, state::ServerState, message::String;
         if parsed isa JSONRPCRequest
             error_info = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Internal server error: $(e)"
+                message = failure_message("Internal server error", e)
             )
             # Log the error
             @error "JSON-RPC error" error_code=ErrorCodes.INTERNAL_ERROR error_message=error_info.message
@@ -343,7 +343,7 @@ function run_server_loop(server::Server, state::ServerState)
                 error_info = get(error_templates, ErrorCodes.INTERNAL_ERROR, 
                     ErrorInfo(
                         code = ErrorCodes.INTERNAL_ERROR,
-                        message = "Internal server error: $(e)"
+                        message = failure_message("Internal server error", e)
                     )
                 )
                 
