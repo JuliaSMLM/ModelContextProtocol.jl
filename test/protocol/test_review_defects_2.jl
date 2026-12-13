@@ -205,6 +205,22 @@ end
         @test tool_reply.result.content[1].text == "late tool"
         @test resource_reply.result.contents[1].text == "late resource"
         @test prompt_reply.result.messages[1].content.text == "late prompt"
+
+        # The helper itself, on functions newer than its caller: the form that takes
+        # the optional argument is found and used, the form without it is the
+        # fallback, and `nothing` can be the optional argument
+        function late_forms()
+            one = Core.eval(@__MODULE__, :(x -> (x,)))
+            two = Core.eval(@__MODULE__, :((x, y) -> (x, y)))
+            call = ModelContextProtocol.call_author_function
+            (call(one, 1; optional = 2), call(two, 1; optional = 2),
+             call(two, 1; optional = nothing), call(one, 1))
+        end
+        without_optional, with_optional, nothing_passed, none_given = late_forms()
+        @test without_optional == (1,)
+        @test with_optional == (1, 2)
+        @test nothing_passed == (1, nothing)
+        @test none_given == (1,)
     end
 
     @testset "HTTP: a mounted server's metadata, an empty body, a refused initialize" begin
