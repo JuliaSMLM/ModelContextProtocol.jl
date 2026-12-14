@@ -137,6 +137,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request with `Expect: 100-continue` to a path the server does not serve got
   `Not Found` with no status line or headers. Every such response is now framed
   in full.
+- HTTP transport: a request with `Expect: 100-continue` that the server read and
+  processed got `100 Continue` followed by the JSON body with no status line and
+  no headers. This held for the JSON answer to any request, `initialize` included,
+  for the `400` sent when a required session id is missing, for the `401` sent for
+  a session id the server did not give out, and for the two `500` answers. Each is
+  now a full response. Requests without that header were answered correctly before
+  and are answered the same way now.
 - `prompts/get` checks required arguments when `arguments` is omitted, as it already
   did when `arguments` was an empty object. A request that names a prompt with
   required arguments and sends none now gets `-32602` in both cases; before, the

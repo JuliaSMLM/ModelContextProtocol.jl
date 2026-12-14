@@ -1371,6 +1371,50 @@
         auth_server.active = false
         ModelContextProtocol.close(auth_transport)
 
+        # After `Expect: 100-continue` the answer to a request that was read and
+        # processed is a complete response too, a status line and headers before
+        # the body: a JSON-RPC answer here, and on a server that requires a
+        # session the answer to `initialize`, the 400 for a missing session id
+        # and the 401 for one the server did not give out
+        expecting(headers, payload) =
+            request("POST", "/", vcat(headers, ["Expect" => "100-continue"]), payload)
+        accepting(at) = ["Host" => at, "Content-Type" => "application/json",
+                         "Accept" => "application/json, text/event-stream"]
+        responses, closed, _ = exchange(expecting(accepting(host), body), 0.3, good)
+        @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200", responses)
+        @test statuses(responses) == ["200", "200"]
+        @test !closed
+
+        session_port = port + 2
+        session_transport = HttpTransport(port = session_port, session_required = true)
+        session_server = mcp_server(name = "expect-session", version = "1.0.0")
+        session_server.transport = session_transport
+        ModelContextProtocol.connect(session_transport)
+        session_task = @async start!(session_server)
+        sleep(2)
+        session_host = "127.0.0.1:$session_port"
+        first_message = """{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"expecting","version":"1"}}}"""
+        responses, _, _ = exchange(expecting(accepting(session_host), first_message); want = 1, to = session_port)
+        @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200", responses)
+        @test occursin("\"id\":7", responses)
+        given = match(r"(?i)\r\nmcp-session-id: ([^\r]+)\r\n", responses)
+        @test given !== nothing
+        session = given === nothing ? "" : String(given[1])
+        in_session(id) = vcat(accepting(session_host), ["Mcp-Session-Id" => id])
+        in_session_good = request("POST", "/", in_session(session), body)
+        other = ModelContextProtocol.generate_session_id()
+        for (status, headers, says) in (("400", accepting(session_host), "Session ID required"),
+                                        ("401", in_session(other), "Invalid session"),
+                                        ("200", in_session(session), "\"id\":1"))
+            responses, closed, _ = exchange(expecting(headers, body), 0.3, in_session_good; to = session_port)
+            @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 $status", responses)
+            @test statuses(responses) == [status, "200"]
+            @test occursin(says, responses)
+            @test !closed
+        end
+        session_server.active = false
+        ModelContextProtocol.close(session_transport)
+
         # A pooling client: rejected and good requests alternating
         for _ in 1:20
             @test HTTP.post(url, ["Content-Type" => "text/plain"], body;

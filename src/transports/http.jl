@@ -871,6 +871,30 @@ function respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractStri
 end
 
 """
+    write_response!(stream::HTTP.Stream, body::AbstractString) -> Nothing
+
+Send the response set on `stream`: its status line and headers, then `body`.
+
+The status and headers are the ones set with `HTTP.setstatus` and
+`HTTP.setheader`. They are written explicitly. A bare `write` leaves that to
+HTTP.jl, which sends them only while the connection is not yet writable, and
+after `Expect: 100-continue` it already is: the body would follow the interim
+`100 Continue` with no status line and no headers.
+
+# Arguments
+- `stream::HTTP.Stream`: The request/response stream; status and headers set, nothing of the response written yet
+- `body::AbstractString`: The response body
+
+# Returns
+- `Nothing`
+"""
+function write_response!(stream::HTTP.Stream, body::AbstractString)
+    HTTP.startwrite(stream)
+    write(stream, body)
+    nothing
+end
+
+"""
     is_result_response(payload::AbstractString) -> Bool
 
 Tell whether a serialized JSON-RPC response carries a result.
@@ -1346,7 +1370,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     ),
                     "id" => nothing
                 ))
-                write(stream, error_response)
+                write_response!(stream, error_response)
                 return nothing
             end
 
@@ -1363,7 +1387,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     ),
                     "id" => nothing
                 ))
-                write(stream, error_response)
+                write_response!(stream, error_response)
                 return nothing
             end
         end
@@ -1489,7 +1513,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                         HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
                     end
                 end
-                write(stream, payload)
+                write_response!(stream, payload)
             else
                 # SSE response stream scoped to this request
                 HTTP.setstatus(stream, 200)
@@ -1559,7 +1583,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                         ),
                         "id" => nothing
                     ))
-                    write(stream, error_response)
+                    write_response!(stream, error_response)
                 end
             end
         finally
@@ -1590,7 +1614,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                     ),
                     "id" => nothing
                 ))
-                write(stream, error_response)
+                write_response!(stream, error_response)
             end
         end
     end
