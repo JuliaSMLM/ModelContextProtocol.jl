@@ -277,6 +277,36 @@ function match_uri_template(template::String, uri::String)::Union{Nothing,Dict{S
     vars
 end
 
+# Marks "no optional argument" in call_author_function, so that `nothing` can be one
+struct NoOptionalArgument end
+
+"""
+    call_author_function(f, args...; optional) -> Any
+
+Call a function the server's author supplied (a tool or prompt handler, a resource
+or template provider, a completion source) in the newest world.
+
+A handler can be defined after the server loop began to run: a tool registered at
+the REPL beside a running server, or a file included later. Called from the loop's
+older world it would be a `MethodError`. With `optional` given, the function is
+called with that extra last argument when it has a method that takes it, and
+without it otherwise.
+
+# Arguments
+- `f`: The author's function
+- `args...`: The arguments every form of the function takes
+- `optional`: One more argument for the form that takes it (a request context, the variables of a URI template); leave it out for none
+
+# Returns
+- `Any`: What the function returned
+"""
+function call_author_function(f, args...; optional = NoOptionalArgument())
+    if !(optional isa NoOptionalArgument) && Base.invokelatest(applicable, f, args..., optional)
+        return Base.invokelatest(f, args..., optional)
+    end
+    Base.invokelatest(f, args...)
+end
+
 """
     convert_to_content_type(result::Any) -> Any
 
@@ -734,8 +764,7 @@ function handle_get_prompt(ctx::RequestContext, params::GetPromptParams)::Handle
             # A prompt handler builds the messages itself. Like tool handlers it may
             # take `(args, ctx)`, dispatched by applicability, and may ask for client
             # input by returning InputRequired (MRTR), which re-runs it on the retry
-            produced = applicable(prompt.handler, args, ctx) ?
-                prompt.handler(args, ctx) : prompt.handler(args)
+            produced = call_author_function(prompt.handler, args; optional = ctx)
             if produced isa InputRequired
                 # Legacy sessions have no wire shape for input_required; the modern
                 # layer converts the value
@@ -860,7 +889,7 @@ function completion_values(sources, arg_name::String, value::String,
     haskey(sources, arg_name) || return String[]
     source = sources[arg_name]
     if source isa Function
-        raw = applicable(source, value, context_args) ? source(value, context_args) : source(value)
+        raw = call_author_function(source, value; optional = context_args)
         # A lone string is almost certainly a bug (it would iterate as characters)
         raw isa AbstractString && throw(ArgumentError(
             "completion source for '$(arg_name)' returned a single string; return a collection of strings"))
@@ -1087,8 +1116,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
                 provider = tmpl.data_provider
                 # Providers may opt into a two-arg form to receive the extracted
                 # template variables (dispatch by applicability, like tool handlers)
-                data = applicable(provider, params.uri, vars) ?
-                       provider(params.uri, vars) : provider(params.uri)
+                data = call_author_function(provider, params.uri; optional = vars)
                 contents = normalize_read_contents(
                     data, params.uri, something(tmpl.mime_type, "application/json"))
                 HandlerResult(
@@ -1117,7 +1145,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
     end
 
     try
-        data = resource.data_provider()
+        data = call_author_function(resource.data_provider)
         contents = normalize_read_contents(data, string(resource.uri), resource.mime_type)
 
         # Use the proper ReadResourceResult struct
@@ -1576,12 +1604,14 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
     end
 
     # Apply default values to arguments if not provided
-    args = isnothing(params.arguments) ? LittleDict{String,Any}() : copy(params.arguments)
+    args = isnothing(params.arguments) ? Dict{String,Any}() : copy(params.arguments)
 
-    # Apply defaults for parameters that have them
+    # Apply defaults for parameters that have them. Each call gets its own copy:
+    # a handler that changes a mutable default (push! to a vector) must not change
+    # it for the next caller or in the schema tools/list reports
     for param in tool.parameters
         if !isnothing(param.default) && !haskey(args, param.name)
-            args[param.name] = param.default
+            args[param.name] = deepcopy(param.default)
         end
     end
 
@@ -1695,7 +1725,7 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
         # progress reporting via `send_progress(ctx, ...)`, the request id, etc.; the
         # plain `handler(args)` form keeps working. Dispatch by applicability (not by
         # catching MethodError, which would mask errors thrown inside a handler).
-        result = applicable(tool.handler, args, ctx) ? tool.handler(args, ctx) : tool.handler(args)
+        result = call_author_function(tool.handler, args; optional = ctx)
 
         # Check if the handler returned a complete CallToolResult
         if result isa CallToolResult
@@ -1706,6 +1736,12 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
         # The handler needs client input (MRTR): pass through untouched
         if result isa InputRequired
             return result
+        end
+
+        # A handler with nothing to say returns `nothing` or `missing`: an empty
+        # content array, whatever the declared return_type
+        if result === nothing || result === missing
+            return CallToolResult(content=Dict{String,Any}[], is_error=false)
         end
 
         # Apply the documented convenience conversions (Dict/String/bytes -> Content)

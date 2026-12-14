@@ -25,20 +25,28 @@ calculator_tool = MCPTool(
     name = "calculate",
     description = "Perform basic arithmetic",
     parameters = [
+        ToolParameter(name = "a", type = "number", description = "First number", required = true),
+        ToolParameter(name = "b", type = "number", description = "Second number", required = true),
         ToolParameter(
-            name = "expression",
+            name = "operation",
             type = "string",
-            description = "Math expression to evaluate",
+            description = "One of add, subtract, multiply, divide",
             required = true
         )
     ],
-    handler = params -> TextContent(
-        text = JSON3.write(Dict(
-            "result" => eval(Meta.parse(params["expression"]))
-        ))
-    )
+    handler = function(params)
+        operations = Dict("add" => +, "subtract" => -, "multiply" => *, "divide" => /)
+        haskey(operations, params["operation"]) ||
+            return TextContent(text = "Unknown operation: use add, subtract, multiply or divide")
+        result = operations[params["operation"]](params["a"], params["b"])
+        TextContent(text = JSON3.write(Dict("result" => result)))
+    end
 )
 ```
+
+A handler receives text chosen by the client. Look the operation up in a table, as
+here; never pass a client's text to `eval` or `Meta.parse`, which would let the client
+run any Julia code on the server.
 
 ## Parameters
 
@@ -204,16 +212,22 @@ calculator_tool = MCPTool(
     name = "calculate",
     description = "Basic calculator",
     parameters = [
+        ToolParameter(name = "a", type = "number", description = "First number", required = true),
+        ToolParameter(name = "b", type = "number", description = "Second number", required = true),
         ToolParameter(
-            name = "expression",
+            name = "operation",
             type = "string",
-            description = "Math expression to evaluate",
+            description = "One of add, subtract, multiply, divide",
             required = true
         )
     ],
-    handler = params -> TextContent(
-        text = JSON3.write(Dict("result" => eval(Meta.parse(params["expression"]))))
-    )
+    handler = function(params)
+        operations = Dict("add" => +, "subtract" => -, "multiply" => *, "divide" => /)
+        haskey(operations, params["operation"]) ||
+            return TextContent(text = "Unknown operation: use add, subtract, multiply or divide")
+        result = operations[params["operation"]](params["a"], params["b"])
+        TextContent(text = JSON3.write(Dict("result" => result)))
+    end
 )
 ```
 

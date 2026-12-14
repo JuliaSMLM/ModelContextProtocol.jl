@@ -1,29 +1,26 @@
 # src/core/init.jl
 
 """
-    normalize_path(path::String) -> String
+    normalize_path(path::AbstractString) -> String
 
-Convert paths to absolute form, resolving relative paths against the project root.
+Convert a path to absolute form, reading a relative path from the working directory.
+
+Up to 0.7.0 a relative path was joined onto this package's own folder. That folder is
+still tried when the path names no directory under the working directory, so a script
+that ran beside a development checkout of the package keeps finding its components.
 
 # Arguments
-- `path::String`: The path to normalize
+- `path::AbstractString`: The path to normalize
 
 # Returns
-- `String`: Absolute, normalized path with all symbolic links resolved
+- `String`: The absolute path, with `.` and `..` resolved
 """
-function normalize_path(path::String)
-    if isnothing(path)
-        return nothing
-    end
-    
-    # Convert to absolute path
-    if !isabspath(path)
-        # Relative paths should be relative to project root
-        path = joinpath(dirname(dirname(@__DIR__)), path)
-    end
-    
-    # Normalize the path (resolve .., ., and symlinks)
-    return abspath(path)
+function normalize_path(path::AbstractString)::String
+    isabspath(path) && return abspath(path)
+    from_working_directory = abspath(path)
+    isdir(from_working_directory) && return from_working_directory
+    from_package = abspath(joinpath(dirname(dirname(@__DIR__)), path))
+    return isdir(from_package) ? from_package : from_working_directory
 end
 
 """
@@ -92,6 +89,12 @@ Automatically register MCP components found in the specified directory structure
 - `dir/prompts/`: Contains prompt definition files
 
 Each subdirectory is optional. Files should be .jl files containing component definitions.
+A directory that does not exist, or holds none of the three subdirectories, registers
+nothing and logs a warning.
+
+Each file is loaded in a module of its own, where `include` reads a path relative to the
+file, so a component can keep helper code in a file beside it (give a helper another
+extension than `.jl`, or put it in a subfolder, so that it is not read as a component).
 
 # Component File Format
 Component files must have the tool/resource/prompt as the **last expression** in the file.
@@ -117,6 +120,14 @@ function auto_register!(server::Server, dir::AbstractString)
         ("prompts", MCPPrompt)
     ]
     
+    if !isdir(dir)
+        @warn "The component directory does not exist; nothing was registered from it" dir
+        return server
+    elseif !any(isdir(joinpath(dir, subdir)) for (subdir, _) in component_dirs)
+        @warn "The component directory has no tools, resources or prompts folder; nothing was registered from it" dir
+        return server
+    end
+
     for (subdir, type) in component_dirs
         component_dir = joinpath(dir, subdir)
         if isdir(component_dir)
@@ -126,14 +137,24 @@ function auto_register!(server::Server, dir::AbstractString)
                         # Create a new module with ModelContextProtocol already imported
                         mod = Module()
                         Core.eval(mod, :(using ModelContextProtocol))
+                        # A module made this way does not have an `include` of its
+                        # own on every Julia version; a component file may include
+                        # a file beside it. `eval` is left as each Julia version
+                        # gives it: a component that needs it writes
+                        # `Core.eval(@__MODULE__, expression)`.
+                        isdefined(mod, :include) ||
+                            Core.eval(mod, :(include(path::AbstractString) = Base.include($mod, path)))
 
                         # Include returns the last expression in the file
                         # Component files should have the tool/resource/prompt as the last expression
                         component = Base.include(mod, file)
 
-                        # Register if it's the expected type
+                        # Register if it's the expected type. Registration reads
+                        # the component (it writes a tool's schema, for one), and
+                        # what the file just defined is visible only in the newest
+                        # world.
                         if component isa type
-                            register!(server, component)
+                            Base.invokelatest(register!, server, component)
                             @info "Registered $type from $file"
                         else
                             @warn "File $file did not return a $type (got $(typeof(component)))"

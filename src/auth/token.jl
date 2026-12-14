@@ -117,6 +117,69 @@ function decode_jwt_payload(token::String)
 end
 
 """
+    claim_scopes(claims::AbstractDict) -> Vector{String}
+
+Read the scopes a token carries from its `scope` claim, or from `scp` when it has no `scope`.
+
+Issuers write the claim two ways: one string of names separated by spaces (RFC 8693
+`scope`, and `scp` from Microsoft Entra) or an array of names (`scp` from Okta and
+others). Both are read. A claim of any other shape grants no scope, and so does
+an array that holds anything but strings.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+
+# Returns
+- `Vector{String}`: The scope names, empty when the token carries none
+"""
+function claim_scopes(claims::AbstractDict)::Vector{String}
+    key = haskey(claims, "scope") ? "scope" : haskey(claims, "scp") ? "scp" : nothing
+    key === nothing && return String[]
+    value = claims[key]
+    value isa AbstractString && return String[String(s) for s in split(value)]
+    value isa AbstractVector && all(s -> s isa AbstractString, value) &&
+        return String[String(s) for s in value]
+    return String[]
+end
+
+"""
+    claim_text(claims::AbstractDict, key::String) -> Union{String,Nothing}
+
+Read a claim that is a string.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+- `key::String`: The claim's name
+
+# Returns
+- `Union{String,Nothing}`: The claim, or `nothing` when it is absent, null or not a string
+"""
+function claim_text(claims::AbstractDict, key::String)::Union{String,Nothing}
+    value = get(claims, key, nothing)
+    value isa AbstractString ? String(value) : nothing
+end
+
+"""
+    malformed_text_claim(claims::AbstractDict, keys) -> Union{String,Nothing}
+
+Find a claim that should be a string and is something else.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+- `keys`: The names of the claims to check
+
+# Returns
+- `Union{String,Nothing}`: The name of the first claim that is present, not null and not a string, or `nothing`
+"""
+function malformed_text_claim(claims::AbstractDict, keys)::Union{String,Nothing}
+    for key in keys
+        value = get(claims, key, nothing)
+        (value === nothing || value isa AbstractString) || return key
+    end
+    nothing
+end
+
+"""
     validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, clock_skew::Int) -> AuthResult
 
 Validate JWT claims (iss, aud, exp, nbf).
@@ -170,15 +233,7 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
 
     # Check required scopes
     if !isempty(config.required_scopes)
-        token_scopes = if haskey(claims, "scope")
-            scope = claims["scope"]
-            scope isa String ? split(scope) : String[]
-        elseif haskey(claims, "scp")
-            scp = claims["scp"]
-            scp isa Vector ? String.(scp) : String[]
-        else
-            String[]
-        end
+        token_scopes = claim_scopes(claims)
 
         for required in config.required_scopes
             if !(required in token_scopes)
@@ -187,18 +242,17 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
         end
     end
 
+    # A claim that names the user must be a string. One of another type is the
+    # token's fault and is refused; it used to make this function throw.
+    malformed = malformed_text_claim(claims, ("sub", "iss", "preferred_username", "name"))
+    malformed === nothing || return AuthResult("Token has malformed $malformed", :invalid_token)
+
     # Build authenticated user
     user = AuthenticatedUser(
-        subject = get(claims, "sub", "unknown"),
-        provider = get(claims, "iss", "unknown"),
-        username = get(claims, "preferred_username", get(claims, "name", nothing)),
-        scopes = if haskey(claims, "scope")
-            String.(split(claims["scope"]))
-        elseif haskey(claims, "scp")
-            String.(claims["scp"])
-        else
-            String[]
-        end,
+        subject = something(claim_text(claims, "sub"), "unknown"),
+        provider = something(claim_text(claims, "iss"), "unknown"),
+        username = something(claim_text(claims, "preferred_username"), claim_text(claims, "name"), Some(nothing)),
+        scopes = claim_scopes(claims),
         claims = claims
     )
 
@@ -520,7 +574,8 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
         result = read_json(String(response.body), Dict{String,Any})
 
         # Check if token is active
-        if !get(result, "active", false)
+        # Only the JSON value `true` is active (RFC 7662); any other value is not
+        if get(result, "active", false) !== true
             return AuthResult("Token is not active", :invalid_token)
         end
 
@@ -548,16 +603,18 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
             end
         end
 
+        # A member that names the user must be a string; one of another type is
+        # refused. It used to make this function throw.
+        malformed = malformed_text_claim(result, ("sub", "iss", "username"))
+        malformed === nothing ||
+            return AuthResult("Introspection response has malformed $malformed", :invalid_token)
+
         # Build user from introspection response
         user = AuthenticatedUser(
-            subject = get(result, "sub", get(result, "username", "unknown")),
-            provider = get(result, "iss", config.issuer),
-            username = get(result, "username", nothing),
-            scopes = if haskey(result, "scope")
-                String.(split(result["scope"]))
-            else
-                String[]
-            end,
+            subject = something(claim_text(result, "sub"), claim_text(result, "username"), "unknown"),
+            provider = something(claim_text(result, "iss"), config.issuer),
+            username = claim_text(result, "username"),
+            scopes = claim_scopes(result),
             claims = result
         )
 

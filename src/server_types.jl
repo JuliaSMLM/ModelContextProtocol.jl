@@ -73,7 +73,9 @@ mutable struct Server
             Dict{Union{String,Int}, Progress}(),
             TaskStore(),
             SubscriptionRegistry(),
-            something(mrtr_state_key, rand(RandomDevice(), UInt8, 32)),
+            # the server's own copy: a caller that clears its buffer after
+            # construction must not change the live key
+            mrtr_state_key === nothing ? rand(RandomDevice(), UInt8, 32) : copy(mrtr_state_key),
             false,
             nothing,
             Dict{String,Vector{Tuple{Vector{String},String}}}(),

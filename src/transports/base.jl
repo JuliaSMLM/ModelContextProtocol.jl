@@ -20,6 +20,12 @@ struct TransportError <: Exception
     message::String
 end
 
+# The transport verbs are methods of the standard functions, not functions of this
+# package with the same names: `connect` is exported, and a second function called
+# `connect` would make the name ambiguous in a program that also loads Sockets
+import Base: close, flush
+import Sockets: connect
+
 # Required interface methods that must be implemented by concrete transports
 
 """
@@ -254,7 +260,7 @@ Close the transport connection and clean up resources.
 # Returns
 - `Nothing`
 """
-function close end
+close(transport::Transport)
 
 """
     is_connected(transport::Transport) -> Bool

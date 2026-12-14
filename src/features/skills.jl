@@ -752,7 +752,7 @@ function read_skill_directory_pinned(dir::String)::Tuple{Dict{String,String},Set
     try
         walk_pinned_skill_directory!(found, directories, Ref(0), dir, handle, resolved, "")
     finally
-        Base.close(handle)  # this module has a `close` of its own for transports
+        Base.close(handle)
     end
     found, directories
 end

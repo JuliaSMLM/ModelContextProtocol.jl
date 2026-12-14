@@ -414,7 +414,11 @@ function start!(server::Server; transport::Union{Transport,Nothing}=nothing)::No
         # generation only, never a fresh queue an overlapping restart installed.
         ensure_task_notifications!(server)
         task_queue = server.task_notification_queue
-        run_server_loop(server, state)
+        # The loop runs in the newest world: a component loaded from a file while
+        # the function that calls start! was already running (auto_register_dir,
+        # or any include or eval) defines its handler in a world newer than that
+        # function's, and called from the older world it is a MethodError
+        Base.invokelatest(run_server_loop, server, state)
     catch e
         server.active = false
         @error "Server error" exception=e
@@ -461,19 +465,17 @@ blocks in `readline`, so `stop!` only takes effect when the next message — or 
 arrives; the normal stdio lifecycle ends via stdin EOF, which runs the same
 graceful-closure path.
 
+Stopping a server that is not running does nothing, so a shutdown path may call
+`stop!` without asking first, and more than once.
+
 # Arguments
 - `server::Server`: The server instance to stop
 
 # Returns
 - `Nothing`: The function returns after setting the server to inactive
-
-# Throws
-- `ServerError`: If the server is not currently running
 """
 function stop!(server::Server)
-    if !server.active
-        throw(ServerError("Server not running"))
-    end
+    server.active || return nothing
 
     server.active = false
     # End the notifications/tasks dispatcher (its FIFO drains, then the consumer

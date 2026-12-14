@@ -530,14 +530,10 @@ ToolParameter(;
 ```julia
 calc_tool = MCPTool(
     name = "calculate",
-    description = "Evaluate math expressions",
+    description = "Divide two numbers",
     parameters = [
-        ToolParameter(
-            name = "expression",
-            type = "string",
-            description = "Math expression to evaluate",
-            required = true
-        ),
+        ToolParameter(name = "a", type = "number", description = "Dividend", required = true),
+        ToolParameter(name = "b", type = "number", description = "Divisor", required = true),
         ToolParameter(
             name = "precision",
             type = "number",
@@ -546,7 +542,7 @@ calc_tool = MCPTool(
         )
     ],
     handler = function(params)
-        result = eval(Meta.parse(params["expression"]))
+        result = params["a"] / params["b"]
         precision = get(params, "precision", 2)  # Uses default
         TextContent(text = string(round(result, digits=Int(precision))))
     end
@@ -2184,26 +2180,29 @@ calc_tool = MCPTool(
     name = "calculate",
     description = "Safe calculator",
     parameters = [
+        ToolParameter(name = "a", type = "number", description = "First number", required = true),
+        ToolParameter(name = "b", type = "number", description = "Second number", required = true),
         ToolParameter(
-            name = "expr",
+            name = "operation",
             type = "string",
-            description = "Expression to calculate",
+            description = "One of add, subtract, multiply, divide",
             required = true
         )
     ],
     handler = function(params)
-        try
-            result = eval(Meta.parse(params["expr"]))
-            return TextContent(text = "Result: $result")
-        catch e
+        # Look the operation up; never evaluate a client's text as code
+        operations = Dict("add" => +, "subtract" => -, "multiply" => *, "divide" => /)
+        if !haskey(operations, params["operation"])
             return CallToolResult(
                 content = [Dict(
                     "type" => "text",
-                    "text" => "Invalid expression: $(string(e))"
+                    "text" => "Unknown operation: $(params["operation"])"
                 )],
                 is_error = true
             )
         end
+        result = operations[params["operation"]](params["a"], params["b"])
+        return TextContent(text = "Result: $result")
     end
 )
 

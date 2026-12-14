@@ -61,21 +61,22 @@ calculator_tool = MCPTool(
     name = "calculate",
     description = "Perform basic arithmetic calculations",
     parameters = [
+        ToolParameter(name = "a", type = "number", description = "First number", required = true),
+        ToolParameter(name = "b", type = "number", description = "Second number", required = true),
         ToolParameter(
-            name = "expression",
+            name = "operation",
             type = "string",
-            description = "Mathematical expression to evaluate",
+            description = "One of add, subtract, multiply, divide",
             required = true
         )
     ],
     handler = function(params)
-        expr = params["expression"]
-        try
-            result = eval(Meta.parse(expr))
-            return TextContent(text = "Result: $result")
-        catch e
-            return TextContent(text = "Error: $e")
-        end
+        # Look the operation up; never evaluate a client's text as code
+        operations = Dict("add" => +, "subtract" => -, "multiply" => *, "divide" => /)
+        haskey(operations, params["operation"]) ||
+            return TextContent(text = "Error: unknown operation")
+        result = operations[params["operation"]](params["a"], params["b"])
+        return TextContent(text = "Result: $result")
     end
 )
 ```
