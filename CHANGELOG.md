@@ -137,6 +137,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request with `Expect: 100-continue` to a path the server does not serve got
   `Not Found` with no status line or headers. Every such response is now framed
   in full.
+- HTTP transport: a request with `Expect: 100-continue` that the server read and
+  processed got `100 Continue` followed by the JSON body with no status line and
+  no headers. This held for the JSON answer to any request, `initialize` included,
+  for the `400` sent when a required session id is missing, for the `401` sent for
+  a session id the server did not give out, and for the two `500` answers. Each is
+  now a full response. A request with that header that the transport did not
+  answer at all (one still being processed when the transport closes, one whose
+  handling fails before any answer, such as a custom token check that throws) got
+  `100 Continue` and then a closed connection; it now gets the bare `500` that
+  such a request gets without the header. Requests without
+  that header were answered correctly before and are answered the same way now.
+- HTTP transport: the `500` for a request body the server cannot read (a malformed
+  chunked body) was a chunked response without its last chunk, with or without
+  `Expect: 100-continue`. It now ends.
 - `prompts/get` checks required arguments when `arguments` is omitted, as it already
   did when `arguments` was an empty object. A request that names a prompt with
   required arguments and sends none now gets `-32602` in both cases; before, the
@@ -173,6 +187,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients reject.
 
 ### Changed
+- HTTP.jl 1.5.5 or later is required; before, any 1.x version was allowed. The HTTP
+  transport tells whether a response has been started from a counter that HTTP.jl
+  1.0.0 to 1.5.4 start at 0 and later versions at -1. On the older versions the
+  transport's own `500` answers were never sent, and a request with
+  `Expect: 100-continue` that ended in one got no answer.
 - Conformance CI now runs the official suite at its 2026-11-10 revision and gates on
   the frozen `--requirements 2026-07-28` set, which passes in full (196 checks). The
   fixture server gained the suite's MRTR (`input-required-result-*`) and JSON Schema
