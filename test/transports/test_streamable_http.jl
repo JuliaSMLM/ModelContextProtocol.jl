@@ -1418,9 +1418,9 @@
 
         # The client of these requests waits: it sends the head with the header,
         # and the body only after a pause in which the interim reply arrives
-        expecting(headers, payload; path = "/") =
-            (head("POST", path, vcat(headers, ["Expect" => "100-continue",
-                                               "Content-Length" => string(ncodeunits(payload))])), 0.3, payload)
+        expecting(headers, payload) =
+            (head("POST", "/", vcat(headers, ["Expect" => "100-continue",
+                                              "Content-Length" => string(ncodeunits(payload))])), 0.3, payload)
         accepting(at) = ["Host" => at, "Content-Type" => "application/json",
                          "Accept" => "application/json, text/event-stream"]
         modern(method) = vcat(accepting(host), ["MCP-Protocol-Version" => "2026-07-28", "Mcp-Method" => method])
@@ -1447,14 +1447,27 @@
         @test complete(responses) == (["500"], "")
         @test closed
 
-        # A request the handler fails on before it answers (a target that is not
-        # a URI) gets the same bare 500 with the header as without it
-        responses, closed, _ = exchange(expecting(accepting(host), body; path = "//[")...; want = 1)
+        # A request whose handler throws before it answers (here a token check
+        # that fails with an exception, `ThrowingValidator` in runtests.jl) gets
+        # the same bare 500 with the header as without it
+        throwing_port = port + 3
+        throwing_transport = HttpTransport(port = throwing_port, auth = ModelContextProtocol.AuthMiddleware(
+            config = ModelContextProtocol.OAuthConfig(issuer = "local", audience = "local"),
+            validator = ThrowingValidator()))
+        throwing_server = mcp_server(name = "expect-throwing", version = "1.0.0")
+        throwing_server.transport = throwing_transport
+        ModelContextProtocol.connect(throwing_transport)
+        throwing_task = @async start!(throwing_server)
+        sleep(2)
+        bearer = vcat(accepting("127.0.0.1:$throwing_port"), ["Authorization" => "Bearer any"])
+        responses, closed, _ = exchange(expecting(bearer, body)...; want = 1, to = throwing_port)
         @test complete(responses) == (["100", "500"], "")
         @test closed
-        responses, closed, _ = exchange(request("POST", "//[", accepting(host), body); want = 1)
+        responses, closed, _ = exchange(request("POST", "/", bearer, body); want = 1, to = throwing_port)
         @test complete(responses) == (["500"], "")
         @test closed
+        throwing_server.active = false
+        ModelContextProtocol.close(throwing_transport)
 
         # On a server that requires a session: the answer to `initialize`, the 400
         # for a missing session id, the 401 for one the server did not give out,

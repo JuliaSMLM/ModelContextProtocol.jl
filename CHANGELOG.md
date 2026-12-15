@@ -144,8 +144,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a session id the server did not give out, and for the two `500` answers. Each is
   now a full response. A request with that header that the transport did not
   answer at all (one still being processed when the transport closes, one whose
-  target is not a URI) got `100 Continue` and then a closed connection; it now gets
-  the bare `500` that such a request gets without the header. Requests without
+  handling fails before any answer, such as a custom token check that throws) got
+  `100 Continue` and then a closed connection; it now gets the bare `500` that
+  such a request gets without the header. Requests without
   that header were answered correctly before and are answered the same way now.
 - HTTP transport: the `500` for a request body the server cannot read (a malformed
   chunked body) was a chunked response without its last chunk, with or without

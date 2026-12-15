@@ -42,6 +42,12 @@ Logging.shouldlog(::CallbackLogger, args...) = true
 Logging.catch_exceptions(::CallbackLogger) = false
 Logging.handle_message(logger::CallbackLogger, level, message, args...; kwargs...) = logger.f(string(message))
 
+# A token check that fails with an exception instead of a refusal (the HTTP
+# transport tests use it for a request whose handler throws before it answers)
+struct ThrowingValidator <: ModelContextProtocol.TokenValidator end
+ModelContextProtocol.validate_token(::ThrowingValidator, token::AbstractString,
+                                    config::ModelContextProtocol.OAuthConfig) = error("the token check failed")
+
 @testset "ModelContextProtocol.jl" begin
     include("core/types.jl")
     include("core/server.jl")
