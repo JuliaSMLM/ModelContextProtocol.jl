@@ -873,7 +873,7 @@ end
 """
     write_response!(stream::HTTP.Stream, body::AbstractString) -> Nothing
 
-Send the response set on `stream`: its status line and headers, then `body`.
+Send the response set on `stream` in full: its status line and headers, `body`, and the end of the body.
 
 The status and headers are the ones set with `HTTP.setstatus` and
 `HTTP.setheader`. They are written explicitly. A bare `write` leaves that to
@@ -881,9 +881,14 @@ HTTP.jl, which sends them only while the connection is not yet writable, and
 after `Expect: 100-continue` it already is: the body would follow the interim
 `100 Continue` with no status line and no headers.
 
+The body is ended here as well (the last chunk of a chunked body). HTTP.jl ends
+it after the handler returns, but not when it then fails to read the rest of the
+request, as it does after a malformed chunked request body: the client would get
+an error response that never ends.
+
 # Arguments
 - `stream::HTTP.Stream`: The request/response stream; status and headers set, nothing of the response written yet
-- `body::AbstractString`: The response body
+- `body::AbstractString`: The whole response body
 
 # Returns
 - `Nothing`
@@ -891,6 +896,65 @@ after `Expect: 100-continue` it already is: the body would follow the interim
 function write_response!(stream::HTTP.Stream, body::AbstractString)
     HTTP.startwrite(stream)
     write(stream, body)
+    HTTP.closebody(stream)
+    nothing
+end
+
+"""
+    answer_unanswered!(stream::HTTP.Stream) -> Bool
+
+Send a bare 500 when no response has been started on `stream`.
+
+# Arguments
+- `stream::HTTP.Stream`: The request/response stream, after its handler ended
+
+# Returns
+- `Bool`: `true` when no response had been started and the stream was open, so the 500 was sent (or the client was gone); `false` when a response had been started
+"""
+function answer_unanswered!(stream::HTTP.Stream)::Bool
+    # nwritten < 0 is HTTP.jl's "no response started" (see handle_request)
+    (stream.nwritten < 0 && isopen(stream)) || return false
+    try
+        HTTP.setstatus(stream, 500)
+        HTTP.startwrite(stream)
+        HTTP.closebody(stream)
+    catch e
+        # the client went away: there is nobody to answer
+        e isa Base.IOError || rethrow()
+    end
+    true
+end
+
+"""
+    serve_request(transport::HttpTransport, stream::HTTP.Stream) -> Nothing
+
+Handle one request and make sure it gets a response.
+
+When a handler returns or throws without having started a response, HTTP.jl
+answers 500 and closes the connection, but only while the connection is not yet
+writable. After `Expect: 100-continue` it is writable, and the client would get
+the interim `100 Continue` and nothing after it. So that 500 is sent here, the
+same one for a request with the header and without, and the error is passed on
+(or raised) for HTTP.jl to close the connection as before.
+
+# Arguments
+- `transport::HttpTransport`: The transport instance
+- `stream::HTTP.Stream`: The request/response stream
+
+# Returns
+- `Nothing`
+
+# Throws
+- What `handle_request` throws, and an `ErrorException` when it returned without a response
+"""
+function serve_request(transport::HttpTransport, stream::HTTP.Stream)
+    try
+        handle_request(transport, stream)
+    catch
+        answer_unanswered!(stream)
+        rethrow()
+    end
+    answer_unanswered!(stream) && error("The HTTP transport wrote no response to a request")
     nothing
 end
 
@@ -1650,7 +1714,7 @@ function connect(transport::HttpTransport)
         
         # Start server in background (serve! returns immediately)
         transport.server = HTTP.serve!(transport.host, transport.port; stream=true) do stream
-            handle_request(transport, stream)
+            serve_request(transport, stream)
         end
     catch e
         @error "Failed to start HTTP server" error=e
