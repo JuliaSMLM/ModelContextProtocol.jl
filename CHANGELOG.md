@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-15
+
 ### Added
 - **Skills extension** (`io.modelcontextprotocol/skills`, SEP-2640, Beta): serve
   [Agent Skills](https://agentskills.io/) with `MCPSkill` and `mcp_server(skills = ...)`
@@ -1131,7 +1133,8 @@ sessions (`2024-11-05`…`2025-11-25`) remain fully compatible.
 - stdio transport
 - Basic protocol compliance
 
-[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.6.0...v0.6.1
 [0.5.4]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.5.3...v0.5.4
