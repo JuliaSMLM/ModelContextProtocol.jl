@@ -186,6 +186,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients reject.
 
 ### Changed
+- HTTP.jl 1.5.5 or later is required; before, any 1.x version was allowed. The HTTP
+  transport tells whether a response has been started from a counter that HTTP.jl
+  1.0.0 to 1.5.4 start at 0 and later versions at -1. On the older versions the
+  transport's own `500` answers were never sent, and a request with
+  `Expect: 100-continue` that ended in one got no answer.
 - Conformance CI now runs the official suite at its 2026-11-10 revision and gates on
   the frozen `--requirements 2026-07-28` set, which passes in full (196 checks). The
   fixture server gained the suite's MRTR (`input-required-result-*`) and JSON Schema
