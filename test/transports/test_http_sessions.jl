@@ -23,6 +23,12 @@ function with_http_server(f; auth = nothing, kwargs...)
     end
 end
 
+struct TalkingValidator <: ModelContextProtocol.TokenValidator end
+function ModelContextProtocol.validate_token(::TalkingValidator, token::AbstractString, config::OAuthConfig)
+    @info "checked the token of $token"
+    ModelContextProtocol.AuthResult(AuthenticatedUser(subject = String(token), provider = "local"))
+end
+
 _session_headers(session, token) = vcat(
     ["Content-Type" => "application/json", "Accept" => "application/json, text/event-stream"],
     session === nothing ? Pair{String,String}[] : ["Mcp-Session-Id" => session],
@@ -154,6 +160,74 @@ end
                     Dict("name" => "running", "arguments" => Dict()); session = session).body)
                 @test occursin("true", reply)
             end
+        end
+    end
+
+    @testset "a stream opened before the client of its session was known" begin
+        with_http_server(tools = [task_tool], resources = [resource]) do server, transport, url, port
+            stranger, heard = _listen_get(port, nothing)
+            r = _session_call(url, "initialize", Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
+                "clientInfo" => Dict("name" => "t", "version" => "1")))
+            a = HTTP.header(r, "Mcp-Session-Id")
+            sleep(0.3)   # the stream found the session, whose client then sends its id
+            _session_post(url, Dict("jsonrpc" => "2.0", "method" => "notifications/initialized"); session = a)
+            @test _session_call(url, "resources/subscribe", Dict("uri" => "s://1"); session = a).status == 200
+            stream, own = _listen_get(port, a)
+            for _ in 1:10
+                notify_resource_updated(server, "s://1")
+            end
+            @test timedwait(() -> count(contains("resources/updated"), own) == 10, 10.0; pollint = 0.05) === :ok
+            @test !any(contains("resources/updated"), heard)
+            Base.close(stranger); Base.close(stream)
+        end
+    end
+
+    @testset "a client that leaves its stream and comes back" begin
+        with_http_server(tools = [task_tool], resources = [resource]) do server, transport, url, port
+            a = _join_server(url)
+            _session_call(url, "resources/subscribe", Dict("uri" => "s://1"); session = a)
+            for pause in (0.3, 1.5)   # after its last message, within a second and later
+                stream, heard = _listen_get(port, a)
+                notify_resource_updated(server, "s://1")
+                @test timedwait(() -> any(contains("resources/updated"), heard), 10.0; pollint = 0.02) === :ok
+                sleep(pause - 0.3)
+                Base.close(stream)
+                sleep(0.3)
+                notify_resource_updated(server, "s://1")   # nobody listens: it waits
+                sleep(0.3)
+                back, heard = _listen_get(port, a)
+                @test timedwait(() -> any(contains("resources/updated"), heard), 10.0; pollint = 0.02) === :ok
+                Base.close(back)
+                @test timedwait(() -> isempty(transport.sse_streams), 10.0; pollint = 0.02) === :ok
+            end
+            # Two streams of one session: a message goes to one, and neither falls silent
+            one, heard1 = _listen_get(port, a); two, heard2 = _listen_get(port, a)
+            sleep(1.2)
+            for n in 1:5
+                notify_resource_updated(server, "s://1")
+                @test timedwait(() -> count(contains("resources/updated"), [heard1; heard2]) == n, 5.0; pollint = 0.02) === :ok
+            end
+            marks = (length(heard1), length(heard2))
+            @test timedwait(() -> length(heard1) > marks[1] && length(heard2) > marks[2], 5.0; pollint = 0.05) === :ok
+            Base.close(one); Base.close(two)
+        end
+    end
+
+    @testset "what a token validator logs reaches no client" begin
+        auth = create_auth_middleware(OAuthConfig(issuer = "local", audience = "local");
+                                      validator = TalkingValidator())
+        with_http_server(auth = auth) do server, transport, url, port
+            a = _join_server(url; token = "ann")
+            socket = Sockets.connect("127.0.0.1", port)
+            write(socket, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept: text/event-stream\r\n" *
+                          "Authorization: Bearer ann\r\nMcp-Session-Id: $a\r\n\r\n")
+            heard = String[]
+            @async try while !eof(socket); push!(heard, readline(socket)); end catch end
+            @test timedwait(() -> any(contains("connected"), heard), 10.0; pollint = 0.02) === :ok
+            reply = String(_session_call(url, "ping"; token = "bob").body)
+            sleep(0.7)
+            @test !any(contains("checked"), [heard; reply])
+            Base.close(socket)
         end
     end
 

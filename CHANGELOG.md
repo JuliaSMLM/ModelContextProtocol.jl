@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- HTTP.jl 2 (2.13.5 or later) is supported, beside HTTP.jl 1 (1.10 or later). Julia's
+  package manager picks the version the other packages of an environment allow. On HTTP.jl 2
+  a request that is refused before its body was read is answered `Connection: close`, and
+  the client makes its next request on a new connection. HTTP.jl 2 also refuses by itself,
+  with an empty 400 or 417, some requests HTTP.jl 1 let through: without a `Host` header or
+  with two, with both `Content-Length` and `Transfer-Encoding`, with a folded header line,
+  or with an `Expect` other than `100-continue`. It checks several requests at the same
+  time when Julia has several threads, so a `TokenValidator` of your own that keeps state
+  must protect it with a lock.
+
+### Fixed
+
+- A request whose `MCP-Protocol-Version` names several versions, on one line or on repeated
+  ones, the 2026-07-28 version among them, with a body of an older version was served as the
+  older one. It is refused, as it was when another header stood between two lines.
+- A `GET` stream opened without a session id before any client had initialized stayed with
+  the session it found first, also when that session's client then used its id. It leaves
+  that session.
+- What a token validator logs goes to the server's log. While one client was connected it was
+  sent to that client, also when another's token was checked.
+- A message for a `GET` stream that could not be written is kept for the client's next one.
+
 ## [0.7.2] - 2026-12-22
 
 ### Security

@@ -15,6 +15,9 @@ abstract type AuthProvider end
     TokenValidator
 
 Abstract type for token validation strategies (JWT, introspection).
+
+On HTTP.jl 2 the server checks several requests at the same time when Julia has several
+threads: a validator that keeps state (a cache, a counter) must protect it with a lock.
 """
 abstract type TokenValidator end
 

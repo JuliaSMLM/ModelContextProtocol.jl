@@ -604,4 +604,5 @@ server.transport = transport
 ModelContextProtocol.connect(transport)
 
 println("Conformance fixture server listening on http://127.0.0.1:$PORT/")
+flush(stdout)  # the conformance workflow waits for this line
 start!(server)

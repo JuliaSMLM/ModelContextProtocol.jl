@@ -62,7 +62,7 @@ end
         elseif request.target == "/applications/own-app/token"
             HTTP.header(request, "Authorization") == "Basic " * base64encode("own-app:s3cret") ||
                 return HTTP.Response(401, "{}")
-            token = JSON3.read(request.body).access_token
+            token = JSON3.read(String(request.body)).access_token
             return get(issued_to, token, "") == "own-app" ?
                 HTTP.Response(200, JSON3.write(Dict("app" => Dict("client_id" => "own-app"), "user" => user))) :
                 HTTP.Response(404, "{}")

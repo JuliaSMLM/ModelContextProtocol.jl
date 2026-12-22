@@ -49,6 +49,10 @@ module ModelContextProtocol
 using JSON3, URIs, DataStructures, OrderedCollections, Logging, Dates, StructTypes, MacroTools, Base64
 
 # 0. JSON parsing of outside text
+import HTTP
+# The package runs on HTTP.jl 1 and 2 (see transports/http_v1.jl and http_v2.jl)
+const HTTP_V2 = pkgversion(HTTP) >= v"2"
+
 include("utils/json.jl")
 
 # 1. All Types (consolidated in dependency order)

@@ -25,6 +25,13 @@ function sign_rs256_fixture(payload::AbstractDict; key_pem::AbstractString, kid:
     return signing_input * "." * b64url(sig)
 end
 
+# A port nothing listens on now
+function free_port()
+    port, listener = Sockets.listenany(Sockets.localhost, rand(20000:40000))
+    Base.close(listener)
+    Int(port)
+end
+
 @testset "Authentication Framework" begin
     @testset "AuthenticatedUser" begin
         user = AuthenticatedUser(
@@ -651,10 +658,10 @@ end
     end
 
     @testset "live http(s) fetch path: streaming + size cap" begin
-        port = rand(20000:40000)
+        port = free_port()
         small = read(joinpath(fixture_dir, "jwks_test.json"), String)
         huge = "{\"keys\":[],\"pad\":\"" * repeat("A", ModelContextProtocol.MAX_JWKS_BYTES + 64) * "\"}"
-        server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+        server = HTTP.listen!("127.0.0.1", port) do http
             target = http.message.target
             HTTP.setstatus(http, 200)
             HTTP.setheader(http, "Content-Type" => "application/json")
@@ -708,8 +715,8 @@ end
     # server emulates the proxy contract: it serves valid JSON only when the client
     # explicitly asked for identity, and garbage "compressed" bytes otherwise.
     small = read(joinpath(@__DIR__, "fixtures", "jwks_test.json"), String)
-    port = rand(20000:40000)
-    server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+    port = free_port()
+    server = HTTP.listen!("127.0.0.1", port) do http
         enc = HTTP.header(http.message, "Accept-Encoding", "")
         HTTP.setstatus(http, 200)
         HTTP.setheader(http, "Content-Type" => "application/json")

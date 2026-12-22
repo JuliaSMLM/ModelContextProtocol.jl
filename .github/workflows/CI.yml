@@ -45,6 +45,28 @@ jobs:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+  http:
+    # The jobs above resolve the newest HTTP.jl; these run the suite on HTTP.jl 1 and on
+    # the oldest HTTP.jl 2 the package allows
+    name: Julia 1.11 - HTTP.jl ${{ matrix.http }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        http: ['1', '2.13.5']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1.11'
+      - uses: julia-actions/cache@v3
+      - name: Pin HTTP.jl
+        run: julia --project=. -e 'using Pkg; Pkg.add(PackageSpec(name="HTTP", version="${{ matrix.http }}")); Pkg.pin("HTTP"); Pkg.status("HTTP")'
+      - uses: julia-actions/julia-runtest@v1
   docs:
     name: Documentation
     runs-on: ubuntu-latest

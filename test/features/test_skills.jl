@@ -748,7 +748,7 @@
                 # (a socket's path has a short length limit, so where the
                 # temporary folder's path is too long for one this part is left out)
                 listener = try
-                    HTTP.Sockets.listen(joinpath(dir, "tool.sock"))
+                    Sockets.listen(joinpath(dir, "tool.sock"))
                 catch e
                     (e isa Base.IOError && e.code == Base.UV_ENAMETOOLONG) || rethrow()
                     nothing
@@ -831,7 +831,7 @@
                 mkpath(joinpath(base, "sw", "out"))
                 write(joinpath(base, "sw", "out", "x"), "file")
                 socket = try
-                    HTTP.Sockets.listen(joinpath(base, "sw", "in", "x"))
+                    Sockets.listen(joinpath(base, "sw", "in", "x"))
                 catch e
                     (e isa Base.IOError && e.code == Base.UV_ENAMETOOLONG) || rethrow()
                     nothing

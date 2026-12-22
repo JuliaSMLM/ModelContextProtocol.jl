@@ -1,6 +1,7 @@
 using Test
 using ModelContextProtocol
 using JSON3, URIs, DataStructures, Logging, Base64, HTTP, Dates
+using Sockets: Sockets
 using OrderedCollections: LittleDict
 using SHA: sha256  # digest checks in the Skills tests
 import YAML  # test-only: a real YAML parser reads the SKILL.md headers the package writes

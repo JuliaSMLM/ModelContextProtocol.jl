@@ -13,7 +13,22 @@ const IDENTITY_CALL_SECONDS = 5
 # answers holds its connection until the limit above, and in the process-wide pool it
 # would hold up every other web request, a tool's own included.
 const IDENTITY_CALLS = 64
-const IDENTITY_POOL = HTTP.Pool(IDENTITY_CALLS)
+@static if HTTP_V2
+    const IDENTITY_CLIENT = Ref{Union{Nothing,HTTP.Client}}(nothing)
+    const IDENTITY_CLIENT_LOCK = ReentrantLock()
+    # Made at the first call: an open client cannot be part of a precompiled package
+    identity_client() = lock(IDENTITY_CLIENT_LOCK) do
+        IDENTITY_CLIENT[] === nothing && (IDENTITY_CLIENT[] = HTTP.Client())
+        IDENTITY_CLIENT[]::HTTP.Client
+    end
+    identity_options() = (; client = identity_client(), connect_timeout = IDENTITY_CALL_SECONDS,
+        response_header_timeout = IDENTITY_CALL_SECONDS, read_idle_timeout = IDENTITY_CALL_SECONDS,
+        request_timeout = 3 * IDENTITY_CALL_SECONDS)
+else
+    const IDENTITY_POOL = HTTP.Pool(IDENTITY_CALLS)
+    identity_options() = (; connect_timeout = IDENTITY_CALL_SECONDS,
+        readtimeout = IDENTITY_CALL_SECONDS, pool = IDENTITY_POOL)
+end
 
 # Calls under way. One more than the pool holds would wait for a connection with no time
 # limit, so it is answered at once: the service is overloaded or not answering
@@ -58,8 +73,7 @@ function identity_request(method::String, url::String, headers, body = "")::Unio
     end
     response = try
         HTTP.request(method, url, headers, body; status_exception = false, retry = false,
-                     connect_timeout = IDENTITY_CALL_SECONDS, readtimeout = IDENTITY_CALL_SECONDS,
-                     pool = IDENTITY_POOL)
+                     identity_options()...)
     catch e
         e isa InterruptException && rethrow()
         # Only the type: the exception holds the request, and with it the token
@@ -537,10 +551,9 @@ function fetch_jwks_http_body(url::String)
     # would arrive compressed and fail JSON parsing. Ask for the bytes uncompressed.
     body = nothing
     HTTP.open("GET", url, ["Accept-Encoding" => "identity", "Accept" => "application/json"];
-              connect_timeout=IDENTITY_CALL_SECONDS, readtimeout=IDENTITY_CALL_SECONDS,
-              retry=false, pool=IDENTITY_POOL) do io
-        HTTP.startread(io)
-        HTTP.status(io.message) == 200 || return
+              retry=false, decompress=false, identity_options()...) do io
+        r = HTTP.startread(io)
+        r.status == 200 || return
         buf = IOBuffer()
         over = false
         while !eof(io)

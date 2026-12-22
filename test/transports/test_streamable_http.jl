@@ -470,6 +470,15 @@
         r = post(mhdrs("tools/call"), call_msg(7))                     # missing Mcp-Name
         @test r.status == 400
         @test JSON3.read(String(r.body))["error"]["code"] == -32020
+        # A repeated header reaches the handler as one value with a comma, and is refused
+        # because it is not the name in the body; a comma as such is allowed (a resource's
+        # address may hold one)
+        r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "echo", "Mcp-Name" => "echo"]), call_msg(8))
+        @test r.status == 400
+        comma = "file:///data/a,b.txt"
+        r = post(vcat(mhdrs("resources/read"), ["Mcp-Name" => comma]), Dict("jsonrpc" => "2.0", "id" => 8,
+            "method" => "resources/read", "params" => Dict("uri" => comma, "_meta" => call_msg(8)["params"]["_meta"])))
+        @test r.status != 400 || JSON3.read(String(r.body)).error.code != -32020
         r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "wrong"]), call_msg(8))
         @test r.status == 400
         r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "echo"]), call_msg(9))
@@ -834,7 +843,7 @@
             # RFC 9110 — SSE is named only in the second one, and the request
             # must not be rejected.)
             body2 = listen_body("sub-2")
-            sock = HTTP.Sockets.connect("127.0.0.1", port)
+            sock = Sockets.connect("127.0.0.1", port)
             write(sock,
                 "POST / HTTP/1.1\r\n" *
                 "Host: 127.0.0.1:$port\r\n" *
@@ -935,7 +944,8 @@
         @test hs(req, "mcp-method") == "tools/list"        # case-insensitive name
         @test hs(req, "Mcp-Name") === nothing
         req2 = HTTP.Request("POST", "/", ["Mcp-Method" => "a", "MCP-METHOD" => "b"])
-        @test hs(req2, "Mcp-Method") === :invalid          # duplicates rejected
+        # Never one of the two: HTTP.jl 2 joins them as it does repeated lines on the wire
+        @test hs(req2, "Mcp-Method") in (:invalid, "a,b")
         req3 = HTTP.Request("POST", "/", ["Mcp-Name" => "foo\tbar"])
         @test hs(req3, "Mcp-Name") == "foo\tbar"           # tab is legal in values
         # HTTP.jl's client-side Request constructor rejects NUL, but the SERVER
@@ -1008,7 +1018,7 @@
             )
             @test response.status == 403
         catch e
-            if e isa HTTP.ExceptionRequest.StatusError
+            if e isa HTTP.StatusError
                 @test e.response.status == 403
             else
                 # Rethrow unexpected errors
@@ -1213,6 +1223,9 @@
         # the connection and a client that pools connections loses its next request
         # ("other side closed"). The read is bounded in bytes and in time; past
         # either bound the response says `Connection: close` and the server closes.
+        # That is on HTTP.jl 1. HTTP.jl 2 reads no body on the handler's behalf: it says
+        # `Connection: close`, and the client makes its next request on a new connection.
+        http2 = ModelContextProtocol.HTTP_V2
         port = 19090 + rand(1001:2000)
         transport = HttpTransport(port = port)
         server = mcp_server(name = "reject-early", version = "1.0.0")
@@ -1234,7 +1247,7 @@
         # the connection, or `wait` seconds passed.
         # Returns (received text, whether the server closed, seconds until done).
         function exchange(parts...; want = 2, wait = 5, to = port)
-            sock = HTTP.Sockets.connect("127.0.0.1", to)
+            sock = Sockets.connect("127.0.0.1", to)
             received = IOBuffer()
             reader = @async try
                 while !eof(sock)
@@ -1287,7 +1300,16 @@
             ("415", head("POST", "/", vcat(text_plain, ["Transfer-Encoding" => "chunked"])) *
                     "80000\r\n" * "x"^(512 * 1024) * "\r\n80000\r\n" * "y"^(512 * 1024) * "\r\n0\r\n\r\n"),
         ]
+        # One early answer and a good request after it, on HTTP.jl 2
+        function early_then_good(first, next, status; to = port)
+            responses, closed, _ = exchange(first; want = 1, to = to)
+            @test statuses(responses) == [status]
+            @test closed == occursin(r"(?i)\r\nconnection: close\r\n", responses)
+            @test statuses(exchange(next; want = 1, to = to)[1]) == ["200"]
+            responses
+        end
         for (status, first) in early
+            http2 && (early_then_good(first, good, status); continue)
             responses, closed, _ = exchange(first, 0.3, good)
             @test statuses(responses) == [status, "200"]
             @test !closed
@@ -1299,11 +1321,23 @@
         # response: a status line and headers, not a bare body
         for (status, path, headers) in (("404", "/elsewhere", json), ("415", "/", text_plain))
             first = request("POST", path, vcat(headers, ["Expect" => "100-continue"]), body)
-            responses, closed, _ = exchange(first, 0.3, good)
-            @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 $status", responses)
-            @test statuses(responses) == [status, "200"]
+            if http2   # it asks for a body only when the handler reads one
+                responses = early_then_good(first, good, status)
+                @test startswith(responses, "HTTP/1.1 $status")
+            else
+                responses, closed, _ = exchange(first, 0.3, good)
+                @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 $status", responses)
+                @test statuses(responses) == [status, "200"]
+            end
             @test occursin(r"(?i)HTTP/1\.1 404[^\r]*\r\n(?:[^\r]+\r\n)*content-length: 9\r\n", responses) ||
                   status != "404"
+        end
+
+        # Two origins on repeated lines are refused, however HTTP.jl hands them over
+        for names in (("Origin", "Origin"), ("Origin", "origin"))
+            twice = request("GET", "/", ["Host" => host, names[1] => "http://localhost/",
+                                         names[2] => "https://example.test"], "")
+            @test statuses(exchange(twice; want = 1)[1]) == ["403"]
         end
 
         # A body over the limit is not read: the response comes at once, says the
@@ -1342,7 +1376,7 @@
         @test statuses(responses) == ["415"]
         @test occursin(r"(?i)\r\nconnection: close\r\n", responses)
         @test closed
-        @test 4 < elapsed < 9
+        @test (http2 ? 0 : 4) < elapsed < 9   # HTTP.jl 2 does not wait for the body
 
         # The 401 of a server that requires a bearer token: the path a remote
         # deployment meets from every client that has not signed in yet
@@ -1364,9 +1398,13 @@
                                              "Authorization" => "Bearer $token"], body)
         unsigned = request("POST", "/", ["Host" => auth_host, "Content-Type" => "application/json"], body)
         for first in (unsigned, signed("sk-wrong"))
-            responses, closed, _ = exchange(first, 0.3, signed("sk-good"); to = auth_port)
-            @test statuses(responses) == ["401", "200"]
-            @test !closed
+            if http2
+                responses = early_then_good(first, signed("sk-good"), "401"; to = auth_port)
+            else
+                responses, closed, _ = exchange(first, 0.3, signed("sk-good"); to = auth_port)
+                @test statuses(responses) == ["401", "200"]
+                @test !closed
+            end
             @test occursin(r"(?i)\r\nwww-authenticate: Bearer", responses)
         end
         auth_server.active = false
@@ -1446,6 +1484,7 @@
         @test closed
         responses, closed, _ = exchange(head("POST", "/", chunked) * bad_chunks; want = 1)
         @test complete(responses) == (["500"], "")
+        @test occursin("\"code\":-32603", responses)   # the client is told, as JSON-RPC
         @test closed
 
         # A request whose handler throws before it answers (here a token check
@@ -1462,7 +1501,7 @@
         sleep(2)
         bearer = vcat(accepting("127.0.0.1:$throwing_port"), ["Authorization" => "Bearer any"])
         responses, closed, _ = exchange(expecting(bearer, body)...; want = 1, to = throwing_port)
-        @test complete(responses) == (["100", "500"], "")
+        @test complete(responses) == (http2 ? ["500"] : ["100", "500"], "")
         @test closed
         responses, closed, _ = exchange(request("POST", "/", bearer, body); want = 1, to = throwing_port)
         @test complete(responses) == (["500"], "")

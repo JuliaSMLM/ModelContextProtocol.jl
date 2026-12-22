@@ -6,6 +6,13 @@ using UUIDs: uuid4
 using Sockets: IPv4, IPv6, TCPSocket
 using Base64: base64decode
 
+# Everything that differs between the two major versions of HTTP.jl is in these files
+@static if HTTP_V2
+    include("http_v2.jl")
+else
+    include("http_v1.jl")
+end
+
 """
     HttpSession(owner; starting::Bool=false)
 
@@ -25,6 +32,8 @@ version, resource subscriptions, log level and notification stream.
 - `started::Float64`: When the server accepted its `initialize`
 - `confirmed::Bool`: Whether a client that leaves its id out completed the handshake for it
 - `streams::Int`: How many `GET` streams deliver its messages
+- `replaces::Union{HttpSession,Nothing}`: The session whose subscriptions and log level it
+  takes over when the server loop next reads a message of it (see `confirm_unnamed!`)
 - `starting::Bool`: Whether it waits for the server to accept the `initialize` that
   carries it
 """
@@ -38,13 +47,14 @@ mutable struct HttpSession
     started::Float64
     confirmed::Bool
     streams::Int
+    replaces::Union{HttpSession,Nothing}
     starting::Bool
 end
 
 function HttpSession(owner; starting::Bool=false)
     state = ServerState()
     state.running = true  # the loop that will process its requests
-    HttpSession(generate_session_id(), owner, state, Channel{String}(Inf), time(), false, time(), false, 0, starting)
+    HttpSession(generate_session_id(), owner, state, Channel{String}(Inf), time(), false, time(), false, 0, nothing, starting)
 end
 
 # Sessions kept at most. Past it the one unused for longest is dropped; its client is
@@ -109,7 +119,7 @@ mutable struct HttpTransport <: Transport
     connected::Bool
     server_task::Union{Task,Nothing}
     active_streams::Dict{String,HTTP.Stream}
-    sse_streams::Dict{String,HTTP.Stream}  # SSE connections
+    sse_streams::Dict{String,HTTP.Stream}  # SSE connections (guarded by channels_lock)
     request_queue::Channel{QueuedHttpRequest}
     response_channels::Dict{String,Channel{Tuple{Symbol,String}}}  # (:notification|:response, payload) per request
     notification_queue::Channel{String}  # For SSE notifications
@@ -121,7 +131,7 @@ mutable struct HttpTransport <: Transport
     session_id::Union{String,Nothing}  # id of the first session
     session_required::Bool  # Whether session is required after init
     protocol_version::String  # MCP protocol version
-    event_counter::Int64  # SSE event IDs
+    @atomic event_counter::Int64  # SSE event IDs; HTTP.jl 2 runs connection handlers in parallel
     allowed_origins::Vector{String}  # CORS security
     allowed_hosts::Vector{String}  # Extra Host-header hostnames accepted by the DNS-rebinding guard
     auth::Union{AuthMiddleware,Nothing}  # OAuth Resource Server token validation (nothing = disabled)
@@ -420,11 +430,25 @@ function confirm_unnamed!(transport::HttpTransport, user)
         newest = argmax(s -> s.started, [s for s in values(transport.sessions) if s.owner == owner && !s.named])
         newest.confirmed && return
         newest.confirmed = true
-        if before.confirmed && before !== newest
-            newest.state.wire_subscriptions = union(newest.state.wire_subscriptions, before.state.wire_subscriptions)
-            newest.state.log_level === nothing && (newest.state.log_level = before.state.log_level)
-        end
+        # Session state is changed in the server loop only (see `take_over!`)
+        before.confirmed && before !== newest && (newest.replaces = before)
     end
+    nothing
+end
+
+"""
+    take_over!(session::HttpSession) -> Nothing
+
+Give a session the resource subscriptions and log level of the one it replaces. Called in
+the server loop.
+"""
+function take_over!(session::HttpSession)
+    before = session.replaces
+    before === nothing && return nothing
+    session.replaces = nothing
+    state = session.state
+    state.wire_subscriptions = union(state.wire_subscriptions, before.state.wire_subscriptions)
+    state.log_level === nothing && (state.log_level = before.state.log_level)
     nothing
 end
 
@@ -508,23 +532,6 @@ stream_session(transport::HttpTransport, user) =
     lock(() -> unnamed_session(transport, session_owner(user)), transport.channels_lock)
 
 """
-    watch_peer(stream::HTTP.Stream) -> Threads.Atomic{Bool}
-
-Watch the connection of a `GET` stream and return a flag that is set once the client has
-gone. Such a request has no body, so the only thing its connection can still report is
-its end; writing alone notices a closed connection only after a message was lost to it.
-"""
-function watch_peer(stream::HTTP.Stream)::Threads.Atomic{Bool}
-    gone = Threads.Atomic{Bool}(false)
-    @async try
-        eof(stream.stream.io) && (gone[] = true)
-    catch
-        gone[] = true
-    end
-    gone
-end
-
-"""
     handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream_id::String;
                       session=nothing, user=nothing)
 
@@ -555,29 +562,31 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
     HTTP.setstatus(stream, 200)
     HTTP.setheader(stream, "Content-Type" => "text/event-stream")
     HTTP.setheader(stream, "Cache-Control" => "no-cache")
-    HTTP.setheader(stream, "Connection" => "keep-alive")
+    HTTP.setheader(stream, "Connection" => STREAM_CONNECTION)
     HTTP.setheader(stream, "X-Accel-Buffering" => "no")  # Disable nginx buffering
     
     # Start writing the stream
     HTTP.startwrite(stream)
     
     # Send initial connection event
-    transport.event_counter += 1
+    event_id = @atomic transport.event_counter += 1
     connection_event = format_sse_event(
         JSON3.write(Dict("type" => "connection", "status" => "connected")),
         event="connection",
-        id=transport.event_counter
+        id=event_id
     )
     write(stream, connection_event)
     Base.flush(stream)
     
     # Store the SSE stream
-    transport.sse_streams[stream_id] = stream
+    lock(() -> (transport.sse_streams[stream_id] = stream), transport.channels_lock)
     client_gone = watch_peer(stream)
     last_write = time()
     count_stream!(s, n) = lock(() -> (s.streams += n), transport.channels_lock)
     session === nothing || count_stream!(session, 1)
 
+    named_by_client = session !== nothing
+    unsent = nothing  # a message taken from the queue and not yet written
     try
         # Keep connection alive and send notifications.
         #
@@ -590,6 +599,11 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
         # iteration that the catch below swallowed, dropping the stream. Regression
         # test: "SSE notification delivery (issue #71 regression)".)
         while transport.connected && isopen(stream) && !client_gone[]
+            # Attached without an id to a session whose client then sent it: not this one's
+            if !named_by_client && session !== nothing && session.named
+                count_stream!(session, -1)
+                session = nothing
+            end
             if session === nothing
                 session = stream_session(transport, user)
                 session === nothing || count_stream!(session, 1)
@@ -607,24 +621,30 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
                 sleep(0.01)
                 continue
             end
-            notification = take!(ch)
+            # In one step: another stream of the same session may take it, on another thread
+            unsent = lock(() -> isready(ch) ? take!(ch) : nothing, ch)
+            unsent === nothing && continue
+            notification = unsent
 
-            transport.event_counter += 1
+            event_id = @atomic transport.event_counter += 1
             event = format_sse_event(
                 notification,
                 event="message",
-                id=transport.event_counter
+                id=event_id
             )
             write(stream, event)
             Base.flush(stream)
+            unsent = nothing
             last_write = time()
         end
     catch e
         @debug "SSE stream closed" stream_id=stream_id error=e
+        # A message that could not be written waits for the client's next stream
+        unsent === nothing || session === nothing || enqueue_notification(transport, session.notifications, unsent)
     finally
         # Clean up
         session === nothing || count_stream!(session, -1)
-        delete!(transport.sse_streams, stream_id)
+        lock(() -> delete!(transport.sse_streams, stream_id), transport.channels_lock)
     end
 end
 
@@ -733,7 +753,9 @@ a gateway may honor a different copy than the backend) and values containing
 non-visible-ASCII bytes (NUL/control/8-bit, which HTTP.jl's parser admits but
 intermediaries interpret divergently) are rejected. Returns the single
 whitespace-stripped value, `nothing` when absent, or `:invalid` when the header
-must cause a -32020 rejection.
+must cause a -32020 rejection. HTTP.jl joins repeated lines that stand together with a
+comma; such a value is returned joined, because a single value may hold a comma, and is
+refused where it is not the one in the body.
 
 # Arguments
 - `request`: The HTTP request
@@ -744,7 +766,7 @@ must cause a -32020 rejection.
 """
 function mcp_standard_header(request, name::String)
     lname = lowercase(name)
-    values = [String(v) for (k, v) in HTTP.headers(request) if lowercase(String(k)) == lname]
+    values = [String(v) for (k, v) in request.headers if lowercase(String(k)) == lname]
     isempty(values) && return nothing
     length(values) > 1 && return :invalid
     v = values[1]
@@ -766,7 +788,7 @@ headers at all, e.g. stdio) disables.
 """
 function collect_param_headers(request)::Dict{String,Any}
     out = Dict{String,Any}()
-    for (k, v) in HTTP.headers(request)
+    for (k, v) in request.headers
         lk = lowercase(String(k))
         startswith(lk, "mcp-param-") || continue
         suffix = lk[length("mcp-param-")+1:end]
@@ -934,212 +956,6 @@ function modern_error_http_status(payload::String)::Int
     return 200
 end
 
-# A response sent before the request body was read (a rejection, a health
-# check). The unread body is read and discarded within these bounds; beyond
-# either, the connection is closed after the response instead.
-const EARLY_RESPONSE_DRAIN_BYTES = 1024 * 1024
-const EARLY_RESPONSE_DRAIN_SECONDS = 5.0
-# After such a close, how long the server keeps discarding what the client is
-# still sending, so that the response is not lost to a connection reset
-const EARLY_RESPONSE_LINGER_SECONDS = 1.0
-
-"""
-    drain_request_body(stream::HTTP.Stream; max_bytes::Int=EARLY_RESPONSE_DRAIN_BYTES,
-                       max_seconds::Real=EARLY_RESPONSE_DRAIN_SECONDS) -> Bool
-
-Read and discard the body of a request that will not be processed, so that its
-connection can serve the client's next request. Bounded in bytes and in time: a
-declared length over `max_bytes` is not read at all, no read takes more than the
-bytes still allowed, and a body that has not fully arrived after `max_seconds`
-is given up on.
-
-# Arguments
-- `stream::HTTP.Stream`: The request stream
-- `max_bytes::Int`: The most body bytes to read
-- `max_seconds::Real`: The longest to wait for the body
-
-# Returns
-- `Bool`: `true` when the whole body was read (or there was none) and the
-  connection is reusable; `false` when the connection must be closed
-"""
-function drain_request_body(stream::HTTP.Stream; max_bytes::Int=EARLY_RESPONSE_DRAIN_BYTES,
-                            max_seconds::Real=EARLY_RESPONSE_DRAIN_SECONDS)::Bool
-    request = stream.message
-    chunked = any(((k, v),) -> lowercase(String(k)) == "transfer-encoding" &&
-                               occursin("chunked", lowercase(String(v))), HTTP.headers(request))
-    if !chunked
-        declared = tryparse(Int, strip(HTTP.header(request, "Content-Length", "0")))
-        declared === nothing && return false   # unreadable length: do not guess
-        declared == 0 && return true
-        declared > max_bytes && return false
-    end
-    # The reads block until data arrives, so they run in their own task and this
-    # one waits for whichever comes first: the end of the body, or the deadline.
-    # (Both may report; the channel holds both without blocking either.)
-    outcome = Channel{Bool}(2)
-    @async put!(outcome, try
-        remaining = max_bytes
-        complete = false
-        probed = false
-        while true
-            if eof(stream)
-                complete = true
-                break
-            end
-            if remaining <= 0
-                # The allowance is used up. A chunked body may end exactly here,
-                # with only its terminating chunk left: one read of zero bytes
-                # lets that framing be consumed without taking more of the body
-                probed && break
-                probed = true
-                readavailable(stream, 0)
-                continue
-            end
-            remaining -= length(readavailable(stream, remaining))
-        end
-        complete
-    catch
-        false
-    end)
-    deadline = Timer(_ -> put!(outcome, false), max_seconds)
-    complete = take!(outcome)
-    Base.close(deadline)
-    complete
-end
-
-"""
-    close_after_response(stream::HTTP.Stream)
-
-Close a connection whose request body was not read to the end, after the response
-has been written. The response is flushed and the sending side shut down first,
-and what the client is still sending is discarded for a short while
-(`EARLY_RESPONSE_LINGER_SECONDS`): closing at once, with request data unread,
-resets the connection and can destroy the response before the client reads it.
-
-# Arguments
-- `stream::HTTP.Stream`: The stream, with its response already written
-"""
-function close_after_response(stream::HTTP.Stream)
-    connection = stream.stream
-    io = connection.io
-    try
-        io isa TCPSocket && closewrite(io)
-        give_up = Timer(_ -> Base.close(io), EARLY_RESPONSE_LINGER_SECONDS)
-        try
-            discarded = 0
-            while discarded <= EARLY_RESPONSE_DRAIN_BYTES && !eof(io)
-                discarded += length(readavailable(io))
-            end
-        finally
-            Base.close(give_up)
-        end
-    catch
-        # the client went away first: nothing left to protect
-    end
-    try
-        Base.close(io)
-    catch
-    end
-    nothing
-end
-
-"""
-    respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractString;
-                   content_type::Union{String,Nothing}="text/plain", headers=()) -> Nothing
-
-Send a complete response for a request whose body has not been read: a rejection
-(401, 403, 404, 405, 415) or a body-less endpoint (the health check, the
-well-known metadata). The request body is read and discarded first, within
-bounds, so the connection stays usable for the client's next request; without
-that the server drops the connection and a client that pools connections loses
-the request it sends next. When the body cannot be discarded within the bounds,
-the response says `Connection: close` and the connection is closed after it.
-
-The response is always framed explicitly (status line, `Content-Length`): after
-`Expect: 100-continue` the connection is already writable, and a bare `write`
-would send the body with no status line.
-
-# Arguments
-- `stream::HTTP.Stream`: The request/response stream; nothing written yet
-- `status::Integer`: The response status
-- `body::AbstractString`: The response body
-- `content_type`: The `Content-Type`, or `nothing` when `headers` carries it
-- `headers`: Further response headers, as pairs
-
-# Returns
-- `Nothing`
-"""
-function respond_early!(stream::HTTP.Stream, status::Integer, body::AbstractString;
-                        content_type::Union{String,Nothing}="text/plain", headers=())
-    reusable = drain_request_body(stream)
-    HTTP.setstatus(stream, status)
-    for (k, v) in headers
-        HTTP.setheader(stream, String(k) => String(v))
-    end
-    content_type === nothing || HTTP.setheader(stream, "Content-Type" => content_type)
-    HTTP.setheader(stream, "Content-Length" => string(ncodeunits(body)))
-    reusable || HTTP.setheader(stream, "Connection" => "close")
-    HTTP.startwrite(stream)
-    write(stream, body)
-    reusable || close_after_response(stream)
-    nothing
-end
-
-"""
-    write_response!(stream::HTTP.Stream, body::AbstractString) -> Nothing
-
-Send the response set on `stream` in full: its status line and headers, `body`, and the end of the body.
-
-The status and headers are the ones set with `HTTP.setstatus` and
-`HTTP.setheader`. They are written explicitly. A bare `write` leaves that to
-HTTP.jl, which sends them only while the connection is not yet writable, and
-after `Expect: 100-continue` it already is: the body would follow the interim
-`100 Continue` with no status line and no headers.
-
-The body is ended here as well (the last chunk of a chunked body). HTTP.jl ends
-it after the handler returns, but not when it then fails to read the rest of the
-request, as it does after a malformed chunked request body: the client would get
-an error response that never ends.
-
-# Arguments
-- `stream::HTTP.Stream`: The request/response stream; status and headers set, nothing of the response written yet
-- `body::AbstractString`: The whole response body
-
-# Returns
-- `Nothing`
-"""
-function write_response!(stream::HTTP.Stream, body::AbstractString)
-    HTTP.startwrite(stream)
-    write(stream, body)
-    HTTP.closebody(stream)
-    nothing
-end
-
-"""
-    answer_unanswered!(stream::HTTP.Stream) -> Bool
-
-Send a bare 500 when no response has been started on `stream`.
-
-# Arguments
-- `stream::HTTP.Stream`: The request/response stream, after its handler ended
-
-# Returns
-- `Bool`: `true` when no response had been started and the stream was open, so the 500 was sent (or the client was gone); `false` when a response had been started
-"""
-function answer_unanswered!(stream::HTTP.Stream)::Bool
-    # nwritten < 0 is HTTP.jl's "no response started" (see handle_request)
-    (stream.nwritten < 0 && isopen(stream)) || return false
-    try
-        HTTP.setstatus(stream, 500)
-        HTTP.startwrite(stream)
-        HTTP.closebody(stream)
-    catch e
-        # the client went away: there is nobody to answer
-        e isa Base.IOError || rethrow()
-    end
-    true
-end
-
 """
     serve_request(transport::HttpTransport, stream::HTTP.Stream) -> Nothing
 
@@ -1163,8 +979,12 @@ same one for a request with the header and without, and the error is passed on
 - What `handle_request` throws, and an `ErrorException` when it returned without a response
 """
 function serve_request(transport::HttpTransport, stream::HTTP.Stream)
+    # What is logged here (by a token validator, say) belongs to no request yet, so it is
+    # the server's and is sent to no client
+    logger = Logging.current_logger()
+    logger isa MCPLogger && (logger = ModernRequestLogger(logger, transport, nothing, nothing))
     try
-        handle_request(transport, stream)
+        with_logger(() -> handle_request(transport, stream), logger)
     catch
         answer_unanswered!(stream)
         rethrow()
@@ -1290,6 +1110,24 @@ function refuse_session(stream::HTTP.Stream, reason::Symbol)
 end
 
 """
+    header_list(request, name::String) -> Vector{String}
+
+The values of every line of a header, for one whose value never holds a comma: HTTP.jl
+joins repeated lines into one value with commas (HTTP.jl 2 always, HTTP.jl 1 when they
+stand together), and a request that gives two values must not pass as one.
+
+# Arguments
+- `request`: The HTTP request
+- `name::String`: The header's name in lowercase
+
+# Returns
+- `Vector{String}`: The values, without surrounding whitespace
+"""
+header_list(request, name::String)::Vector{String} =
+    [String(strip(v)) for (k, line) in request.headers if lowercase(String(k)) == name
+     for v in eachsplit(String(line), ',')]
+
+"""
     handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
 Handle incoming HTTP requests following the Streamable HTTP specification.
@@ -1304,7 +1142,7 @@ Returns a single JSON response per request.
 """
 function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     request = stream.message
-    method = HTTP.method(request)
+    method = request.method
     target = request.target
     path = HTTP.URI(target).path
 
@@ -1335,8 +1173,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     # matters: disable_auth() installs a middleware that accepts everyone anonymously,
     # which provides no rebinding protection at all.
     if !is_auth_enabled(transport) && is_loopback_host(transport.host)
-        host_values = [v for (k, v) in HTTP.headers(request) if lowercase(k) == "host"]
-        origin_values = [v for (k, v) in HTTP.headers(request) if lowercase(k) == "origin"]
+        host_values = header_list(request, "host")
+        origin_values = header_list(request, "origin")
         violation = if length(host_values) > 1 || length(origin_values) > 1
             # Duplicate authority headers are a smuggling vector: different components
             # may honor different copies, so reject outright
@@ -1387,8 +1225,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     if method == "GET"
         # The modern era removed the GET endpoint: a GET declaring a modern
         # MCP-Protocol-Version gets 405, never the legacy SSE stream or health body
-        get_version = strip(HTTP.header(request, "MCP-Protocol-Version", ""))
-        if get_version in MODERN_PROTOCOL_VERSIONS
+        if any(in(MODERN_PROTOCOL_VERSIONS), header_list(request, "mcp-protocol-version"))
             respond_early!(stream, 405, "Method Not Allowed")
             return nothing
         end
@@ -1458,7 +1295,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
     # Made lenient to support clients like Claude Code that may not send correct Accept headers.
     # Repeated Accept fields are combined (RFC 9110: equivalent to comma-joined) —
     # HTTP.header would return only the first instance.
-    accept_header = join((String(v) for (k, v) in HTTP.headers(request)
+    accept_header = join((String(v) for (k, v) in request.headers
                           if lowercase(String(k)) == "accept"), ",")
     if !contains(accept_header, "application/json") || !contains(accept_header, "text/event-stream")
         @debug "Client Accept header doesn't meet spec requirements" accept=accept_header expected="application/json, text/event-stream"
@@ -1547,9 +1384,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # gateway routing on the headers and a backend executing the legacy body
         # see two different requests, which is exactly the attack the mirrored
         # headers exist to prevent.
-        header_claims_modern = any(strip(String(v)) in MODERN_PROTOCOL_VERSIONS
-                                   for (k, v) in HTTP.headers(request)
-                                   if lowercase(String(k)) == "mcp-protocol-version")
+        header_claims_modern = any(in(MODERN_PROTOCOL_VERSIONS), header_list(request, "mcp-protocol-version"))
         claims_modern = is_modern || header_claims_modern || marker_mistyped
 
         if is_invalid
@@ -1576,7 +1411,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             @debug "Received client JSON-RPC response; acknowledging with 202"
             HTTP.setstatus(stream, 202)
             HTTP.setheader(stream, "Content-Length" => "0")
-            HTTP.startwrite(stream)
+            acknowledge!(stream)
             return nothing
         end
 
@@ -1673,7 +1508,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             @debug "Dropping a notification whose protocol version marker is not a string"
             HTTP.setstatus(stream, 202)
             HTTP.setheader(stream, "Content-Length" => "0")
-            HTTP.startwrite(stream)
+            acknowledge!(stream)
             return nothing
         end
 
@@ -1723,7 +1558,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             end
             HTTP.setheader(stream, "Content-Length" => "0")
             # No body for 202 Accepted per spec
-            HTTP.startwrite(stream)  # Ensure headers are sent
+            # Before the message is queued, which can wait for a busy server
+            acknowledge!(stream)
 
             # Queue legacy notifications for processing; drop modern-marked ones
             if !claims_modern
@@ -1817,8 +1653,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 HTTP.startwrite(stream)
                 last_write = time()
                 while true
-                    transport.event_counter += 1
-                    write(stream, format_sse_event(payload, event="message", id=transport.event_counter))
+                    event_id = @atomic transport.event_counter += 1
+                    write(stream, format_sse_event(payload, event="message", id=event_id))
                     Base.flush(stream)
                     last_write = time()
                     kind === :response && break
@@ -1855,10 +1691,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         catch e
             if !(e isa InvalidStateException)
                 @debug "Error waiting for response" error=e
-                # nwritten starts at -1 and startwrite() sets it to 0, so this is
-                # HTTP.jl's own "response not started yet" signal (there is no
-                # public predicate for it) — only then is a 500 body still legal
-                if stream.nwritten < 0
+                # Only before a response has started is a 500 body still legal
+                if response_startable(stream)
                     HTTP.setstatus(stream, 500)
                     HTTP.setheader(stream, "Content-Type" => "application/json")
                     error_response = JSON3.write(Dict(
@@ -1885,11 +1719,11 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # A client that disconnects mid-request surfaces as EOFError (read) or IOError
         # (broken pipe on write) — benign connection teardown, not a server fault. Log it
         # at debug and do not attempt to write a 500 to an already-closed stream.
-        if e isa EOFError || e isa Base.IOError
+        if client_went_away(e)
             @debug "Client disconnected while handling request" error=e
         else
             @error "Error handling request" error=e
-            if stream.nwritten < 0  # response not started (see comment above)
+            if response_startable(stream)
                 HTTP.setstatus(stream, 500)
                 HTTP.setheader(stream, "Content-Type" => "application/json")
                 error_response = JSON3.write(Dict(
@@ -1934,9 +1768,10 @@ function connect(transport::HttpTransport)
     try
         @info "Starting HTTP server" host=transport.host port=transport.port endpoint=transport.endpoint
         
-        # Start server in background (serve! returns immediately)
-        transport.server = HTTP.serve!(transport.host, transport.port; stream=true) do stream
-            serve_request(transport, stream)
+        # Start server in background (listen! returns immediately)
+        transport.server = HTTP.listen!(transport.host, transport.port; LISTEN_OPTIONS...) do stream
+            # The newest method of an author's validator, also one defined after the start
+            Base.invokelatest(serve_request, transport, stream)
         end
     catch e
         @error "Failed to start HTTP server" error=e
@@ -2058,6 +1893,7 @@ function read_message(transport::HttpTransport)::Union{String,Nothing}
             transport.current_request_auth = env.user
             transport.current_request_param_headers = env.param_headers
             transport.current_session = env.session
+            env.session === nothing || take_over!(env.session)
 
             return env.body
         end
