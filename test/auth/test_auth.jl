@@ -346,21 +346,6 @@ end
         @testset "GITHUB_API_URL constant" begin
             @test ModelContextProtocol.GITHUB_API_URL == "https://api.github.com"
         end
-
-        @testset "GitHub auth integration without real token" begin
-            # Test that validation fails gracefully without valid token
-            auth = create_github_auth(
-                allowed_users = ["user1"]
-            )
-
-            # Without a real GitHub token, validation should fail
-            # Note: This doesn't actually call GitHub API in test
-            result = authenticate_request(auth, "Bearer fake-token-12345")
-
-            # The request will fail because we can't reach GitHub API or token is invalid
-            @test result.success == false
-            @test result.error_code == :invalid_token
-        end
     end
 end
 
@@ -661,7 +646,7 @@ end
             token = _sign(base_claims(); key_pem = "jwks_test_key.pem", kid = "test-key-1")
             r = validate_token(v, token, cfg)  # must not throw
             @test !r.success
-            @test r.error_code == :invalid_token
+            @test r.error_code == :unavailable  # not judged: the key set cannot be read
         end
     end
 

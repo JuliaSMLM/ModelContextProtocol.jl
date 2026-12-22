@@ -33,6 +33,7 @@ Base.@kwdef mutable struct RequestContext
     client_capabilities::Any = nothing  # modern-era _meta clientCapabilities (raw parsed view); nothing on legacy requests
     params_digest::Union{Nothing,String} = nothing  # canonical params digest of a modern MRTR-method request
     detach::Union{Nothing,TaskDetachState} = nothing  # set for detachable modern tool calls (tasks extension); enables task_detach(ctx)
+    route::Any = nothing  # where this request's own notifications go (see notification_route); kept here because a task the handler starts does not inherit the loop's task-local route
 end
 
 """
@@ -56,17 +57,26 @@ accepts the `RequestContext` (its second argument) can call this during a long
 operation to report progress.
 
 Returns `false` (a no-op) when the client did not supply a `progressToken`, no
-transport is connected, or the call is a detachable modern-era task call (tasks
+transport is connected, the call is a detachable modern-era task call (tasks
 extension: `notifications/progress` is not supported on tasks, and the spawned
-handler has no request stream to route them to), so it is always safe to call.
+handler has no request stream to route them to), or the call runs as a legacy
+background task over HTTP (there the only stream left is one every connected
+client may read), so it is always safe to call.
 Send an increasing `progress`; include `total` for a determinate bar and
 `message` for a status line.
+
+It may be called from a task the handler starts. Over HTTP the message travels on the
+reply stream of the request `ctx` belongs to and on no other; once that request has
+been answered, or when its client is gone or has too many messages waiting, the
+message is dropped and the call returns `false`.
 """
 function send_progress(ctx::RequestContext, progress::Real;
                        total::Union{Real,Nothing}=nothing,
                        message::Union{String,Nothing}=nothing)::Bool
     (ctx.progress_token === nothing || ctx.server.transport === nothing ||
      ctx.detach !== nothing) && return false
+    # A legacy background task has no request to answer on: see task_pushes_allowed
+    (ctx.task !== nothing && !task_pushes_allowed(ctx.server.transport)) && return false
     params = Dict{String,Any}(
         "progressToken" => ctx.progress_token,
         "progress" => Float64(progress),
@@ -74,10 +84,13 @@ function send_progress(ctx::RequestContext, progress::Real;
     total !== nothing && (params["total"] = Float64(total))
     message !== nothing && (params["message"] = message)
     try
-        send_notification(
-            ctx.server.transport,
-            serialize_message(JSONRPCNotification(method="notifications/progress", params=params)),
-        )
+        notification = serialize_message(JSONRPCNotification(method="notifications/progress", params=params))
+        # The request's own route, not the calling task's: a task the handler started
+        # has none, and send_notification would put the message on the stream every
+        # connected client may read
+        ctx.route === nothing ||
+            return deliver_log_notification(ctx.server.transport, ctx.route, notification; drop_oldest=true)
+        send_notification(ctx.server.transport, notification)
         return true
     catch
         return false
@@ -480,9 +493,13 @@ function handle_set_level(ctx::RequestContext, params::SetLevelParams)::HandlerR
         )
     end
 
+    ctx.state.log_level = mcp_level_to_julia(params.level)
     logger = Logging.global_logger()
     if logger isa MCPLogger
-        logger.min_level = mcp_level_to_julia(params.level)
+        # The logger serves every session, so it lets through what the most verbose of
+        # them asked for; each session's own level is applied where a record is sent
+        logger.min_level = minimum(something(s.log_level, Logging.Info)
+                                   for s in [ctx.state; legacy_session_states(ctx.server)])
         # Re-install: global_logger caches min_enabled_level in the LogState at install
         # time, so a field mutation alone never reaches the @debug/@info early-out check
         Logging.global_logger(logger)
@@ -1196,6 +1213,10 @@ function handle_list_resource_templates(ctx::RequestContext,
     )
 end
 
+# Resources one legacy session may subscribe to: a client chooses the URIs, and the server
+# keeps them for as long as the session lasts
+const MAX_SESSION_SUBSCRIPTIONS = 10_000
+
 """
     handle_subscribe_resource(ctx::RequestContext, params::SubscribeParams) -> HandlerResult
 
@@ -1214,6 +1235,11 @@ function handle_subscribe_resource(ctx::RequestContext, params::SubscribeParams)
     # Copy-on-write: notify_resource_updated may read this set from an off-loop
     # task, so replace the Set rather than mutating it in place — a field swap
     # always leaves readers with a consistent snapshot
+    if length(ctx.state.wire_subscriptions) >= MAX_SESSION_SUBSCRIPTIONS &&
+       !(params.uri in ctx.state.wire_subscriptions)
+        return HandlerResult(error = ErrorInfo(code = ErrorCodes.INTERNAL_ERROR,
+            message = "resources/subscribe: limit of $(MAX_SESSION_SUBSCRIPTIONS) subscriptions reached"))
+    end
     ctx.state.wire_subscriptions = union(ctx.state.wire_subscriptions, (params.uri,))
     HandlerResult(
         response = JSONRPCResponse(
@@ -1668,7 +1694,8 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
             requested_ttl = raw_ttl === nothing ? nothing : round(Int, raw_ttl)
             record = create_task!(ctx.server.tasks, "tools/call";
                                   requested_ttl_ms=requested_ttl,
-                                  principal=task_principal(ctx))
+                                  principal=task_principal(ctx),
+                                  required_scopes=tool.required_scopes)
             # Snapshot the wire shape before spawning so the CreateTaskResult always
             # reports the creation-time "working" status
             wire = lock(ctx.server.tasks.lock) do
@@ -1708,6 +1735,30 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
 end
 
 """
+    missing_arguments(tool::MCPTool, args::AbstractDict) -> Vector{String}
+
+Name the required arguments a call leaves out, defaults already applied: those of
+`parameters` declared `required`, or the top-level `required` list of a tool that gives
+its own `input_schema`.
+
+# Arguments
+- `tool::MCPTool`: The tool
+- `args::AbstractDict`: The call's arguments
+
+# Returns
+- `Vector{String}`: The missing names, empty when the call has them all
+"""
+function missing_arguments(tool::MCPTool, args::AbstractDict)::Vector{String}
+    required = if tool.input_schema === nothing
+        String[p.name for p in tool.parameters if p.required]
+    else
+        listed = get(tool.input_schema, "required", get(tool.input_schema, :required, nothing))
+        listed isa Union{AbstractVector,Tuple} ? String[string(n) for n in listed] : String[]
+    end
+    filter!(name -> !haskey(args, name), required)
+end
+
+"""
     execute_tool_call(tool::MCPTool, args::AbstractDict, ctx::RequestContext)
         -> Union{CallToolResult,ErrorInfo}
 
@@ -1720,6 +1771,13 @@ task-augmented executions.
 function execute_tool_call(tool::MCPTool, args::AbstractDict,
                            ctx::RequestContext)::Union{CallToolResult,ErrorInfo,InputRequired}
     try
+        # Reported inside the result, as the specification asks for input errors: that is
+        # what the model reads, and it can correct the call
+        absent = missing_arguments(tool, args)
+        isempty(absent) || return CallToolResult(is_error = true, content = Dict{String,Any}[
+            Dict{String,Any}("type" => "text",
+                             "text" => "Missing required argument$(length(absent) > 1 ? "s" : ""): $(join(absent, ", "))")])
+
         # Call the tool handler. Handlers may opt into a context-aware form
         # `handler(args, ctx)` to access the RequestContext — `ctx.authenticated_user`,
         # progress reporting via `send_progress(ctx, ...)`, the request id, etc.; the
@@ -1798,25 +1856,50 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
 end
 
 """
+    AuthoredError
+
+The exceptions whose text is written to be read: `error("...")`, `ArgumentError` and a
+failed `@assert`. Only these are quoted to a client; any other exception can hold the
+server's own values (a `MethodError` holds every argument of the failed call, an HTTP
+client's error holds the request with its keys).
+"""
+const AuthoredError = Union{ErrorException,ArgumentError,AssertionError}
+
+"""
     failure_message(prefix::AbstractString, e) -> String
 
-Write the error message for a caller's function, or a step of the server, that threw `e`.
+Write the message a client gets when a caller's function, or a step of the server, threw
+`e`. Call it from the `catch` block: an exception whose text is withheld from the client
+is written to the operator's log in full, with its stack trace.
 
 # Arguments
 - `prefix::AbstractString`: What failed, such as `Tool execution failed`
 - `e`: The exception
 
 # Returns
-- `String`: The prefix, a colon, and the exception as Julia shows it; when showing the
-  exception itself throws, the form `safe_error_message` gives. A message is always
+- `String`: The prefix, a colon, and the exception as Julia shows it for an
+  [`AuthoredError`](@ref), or the name of its type for any other. A message is always
   returned, so the request is answered and a background task ends
 """
 function failure_message(prefix::AbstractString, e)::String
-    try
-        "$(prefix): $(e)"
-    catch
-        safe_error_message(String(prefix), e)
+    if e isa AuthoredError
+        try
+            return "$(prefix): $(e)"
+        catch  # a message that cannot be shown
+        end
     end
+    trace = try
+        sprint(showerror, e, catch_backtrace())
+    catch  # an exception that cannot be shown
+        string(typeof(e))
+    end
+    # `exception` keeps the record from the client (see `client_may_see`). Best effort: a
+    # logger that throws must not lose the reply
+    try
+        @error "$(prefix)" exception=e trace
+    catch
+    end
+    "$(prefix): $(nameof(typeof(e)))"
 end
 
 """
@@ -1828,7 +1911,7 @@ Write the error message for a tool handler that threw `e`.
 - `e`: The exception
 
 # Returns
-- `String`: `Tool execution failed: ` followed by the exception, as `failure_message` writes it
+- `String`: `Tool execution failed: ` followed by what `failure_message` tells a client
 """
 tool_failure_message(e)::String = failure_message("Tool execution failed", e)
 
@@ -1856,11 +1939,13 @@ end
 """
     task_principal(ctx::RequestContext) -> Union{String,Nothing}
 
-The authorization principal tasks are bound to: the authenticated subject when HTTP
-auth is enabled, otherwise `nothing` (single-user transports like stdio).
+The authorization principal tasks are bound to: the provider and subject of the
+request's user, in the form [`principal_identity`](@ref) writes (two providers can
+issue the same subject, so the subject alone names no one), or `nothing` when the
+request carries no user (single-user transports like stdio).
 """
 task_principal(ctx::RequestContext) =
-    ctx.authenticated_user === nothing ? nothing : ctx.authenticated_user.subject
+    ctx.authenticated_user === nothing ? nothing : principal_identity(ctx.authenticated_user)
 
 """
     tasks_list_offered(server::Server) -> Bool
@@ -1891,6 +1976,57 @@ function tasks_cancel_offered(server::Server)::Bool
 end
 
 """
+    with_background_task_logs(f, server::Server)
+
+Run `f`, the handler of a legacy background task, so that its log records go where
+the transport allows. Where [`task_pushes_allowed`](@ref) is `false` they are written
+to the server's own log stream and never sent to a client. The rule is installed as
+the logger and not as a task-local flag, so it also holds in the tasks the handler
+starts: those inherit the logger, not the flag.
+
+# Arguments
+- `f`: The function to run, called with no arguments
+- `server::Server`: The server whose transport decides
+
+# Returns
+- What `f` returns
+"""
+function with_background_task_logs(f, server::Server)
+    transport = server.transport
+    logger = Logging.current_logger()
+    # A logger that is not the package's own never sends to a client
+    (transport === nothing || task_pushes_allowed(transport) || !(logger isa MCPLogger)) && return f()
+    # No route and no level: a scope that delivers nothing
+    with_logger(f, ModernRequestLogger(logger, transport, nothing, nothing))
+end
+
+"""
+    with_legacy_request_logs(f, server::Server, state::ServerState)
+
+Run `f`, the handling of a legacy request over HTTP, so that its log records travel on
+that request's own reply stream, at the level its session chose, and on no other. The
+rule is installed as the logger, which the tasks a handler starts inherit: a record one
+of them writes after the reply goes to the server's log, not to whichever client listens.
+
+# Arguments
+- `f`: The function to run, called with no arguments
+- `server::Server`: The server
+- `state::ServerState`: The state of the request's session
+
+# Returns
+- What `f` returns
+"""
+function with_legacy_request_logs(f, server::Server, state::ServerState)
+    route = get(task_local_storage(), :mcp_notification_route, nothing)
+    logger = Logging.current_logger()
+    # Without a route (stdio) there is one client, and everything may go to it
+    (route === nothing || !(logger isa MCPLogger) || logger.transport !== server.transport ||
+     !logger.transport_active[]) && return f()
+    level = julia_level_to_mcp(something(state.log_level, Logging.Info))
+    with_logger(f, ModernRequestLogger(logger, server.transport, route, level))
+end
+
+"""
     spawn_task_execution!(ctx::RequestContext, tool::MCPTool, args::AbstractDict,
                           record::TaskRecord) -> Nothing
 
@@ -1913,7 +2049,9 @@ function spawn_task_execution!(ctx::RequestContext, tool::MCPTool, args::Abstrac
     )
     Threads.@spawn begin
         outcome = try
-            execute_tool_call(tool, args, task_ctx)
+            with_background_task_logs(server) do
+                execute_tool_call(tool, args, task_ctx)
+            end
         catch e
             # execute_tool_call catches handler errors itself; this guards the glue
             ErrorInfo(code=ErrorCodes.INTERNAL_ERROR, message=tool_failure_message(e))
@@ -1942,6 +2080,7 @@ not rely on these notifications per spec).
 function notify_task_status(server::Server, record::TaskRecord)::Nothing
     transport = server.transport
     transport === nothing && return nothing
+    task_pushes_allowed(transport) || return nothing
     params = lock(server.tasks.lock) do
         Dict{String,Any}(task_wire(record))
     end
@@ -2029,7 +2168,8 @@ function handle_get_task(ctx::RequestContext, params::GetTaskParams)::HandlerRes
     tasks_supported(ctx) || return tasks_unsupported_result("tasks/get")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
     wire = lock(store.lock) do
         task_wire(record)
     end
@@ -2050,7 +2190,8 @@ function handle_task_result(ctx::RequestContext, params::TaskResultParams)::Hand
     tasks_supported(ctx) || return tasks_unsupported_result("tasks/result")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
 
     immediate = lock(store.lock) do
         task_is_terminal(record) ? task_terminal_response(ctx.request_id, record) : nothing
@@ -2089,7 +2230,8 @@ function handle_cancel_task(ctx::RequestContext, params::CancelTaskParams)::Hand
     tasks_cancel_offered(ctx.server) || return tasks_unsupported_result("tasks/cancel")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
 
     if cancel_task!(store, record)
         notify_task_status(ctx.server, record)
@@ -2304,7 +2446,8 @@ function handle_request(server::Server, state::ServerState, request::Request;
         state=state,
         request_id=request.id,
         progress_token=request.meta.progress_token,
-        authenticated_user=authenticated_user
+        authenticated_user=authenticated_user,
+        route=get(task_local_storage(), :mcp_notification_route, nothing)
     )
 
     request_start = time()
@@ -2394,7 +2537,7 @@ function handle_request(server::Server, state::ServerState, request::Request;
 
         # Request-lifecycle log line: quiet by default (Debug); enable at runtime with
         # logging/setLevel "debug" to see method/id/duration/outcome per request
-        @debug "request completed" method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
+        @debug REQUEST_LOG_MESSAGE method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
 
         # Return response or error. A deferred result (e.g. a blocking tasks/result)
         # returns nothing: the response will be delivered later via deliver_response.

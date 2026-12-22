@@ -772,8 +772,12 @@ Track the internal state of an MCP server during operation.
 - `running::Bool`: Whether the server main loop is active
 - `last_request_id::Int`: Last used request ID for server-initiated requests
 - `pending_requests::Dict{RequestId,String}`: Map of request IDs to method names
-- `protocol_version::Union{String,Nothing}`: MCP protocol version negotiated during initialization (see `negotiate_version`), or `nothing` before the client initializes. Server-global, not data-raced: all handler execution is serialized through `run_server_loop`. As with `session_id`, the transport is single-session, so a repeat `initialize` overwrites this ("last initialize wins")
+- `protocol_version::Union{String,Nothing}`: MCP protocol version negotiated during initialization (see `negotiate_version`), or `nothing` before the client initializes. Not data-raced: all handler execution is serialized through `run_server_loop`
 - `wire_subscriptions::Set{String}`: Resource URIs the client subscribed to via `resources/subscribe`
+- `log_level::Union{LogLevel,Nothing}`: The level the client chose with `logging/setLevel`
+
+One value belongs to one legacy session. A stdio server has one; over HTTP each client
+that initializes has its own (`HttpSession`).
 """
 mutable struct ServerState
     initialized::Bool
@@ -782,8 +786,9 @@ mutable struct ServerState
     pending_requests::Dict{RequestId, String}  # method name for each pending request
     protocol_version::Union{String,Nothing}    # negotiated MCP protocol version (set on initialize)
     wire_subscriptions::Set{String}            # URIs subscribed via resources/subscribe
+    log_level::Union{LogLevel,Nothing}         # chosen via logging/setLevel
 
-    ServerState() = new(false, false, 0, Dict(), nothing, Set{String}())
+    ServerState() = new(false, false, 0, Dict(), nothing, Set{String}(), nothing)
 end
 
 # Server type moved to server_types.jl to resolve Transport dependency

@@ -22,7 +22,8 @@ abstract type TokenValidator end
     AuthenticatedUser(; subject::String, provider::String,
                       username::Union{String,Nothing}=nothing,
                       scopes::Vector{String}=String[],
-                      claims::Dict{String,Any}=Dict{String,Any}())
+                      claims::Dict{String,Any}=Dict{String,Any}(),
+                      username_is_display_name::Bool=false)
 
 Represent an authenticated user after successful token validation.
 
@@ -32,6 +33,8 @@ Represent an authenticated user after successful token validation.
 - `username::Union{String,Nothing}`: Human-readable username if available
 - `scopes::Vector{String}`: Granted OAuth scopes
 - `claims::Dict{String,Any}`: Raw claims from the token
+- `username_is_display_name::Bool`: Whether `username` is only the token's `name` claim.
+  That is free text the account's holder chooses, so an allowlist never matches it
 """
 Base.@kwdef struct AuthenticatedUser
     subject::String
@@ -39,7 +42,11 @@ Base.@kwdef struct AuthenticatedUser
     username::Union{String,Nothing} = nothing
     scopes::Vector{String} = String[]
     claims::Dict{String,Any} = Dict{String,Any}()
+    username_is_display_name::Bool = false
 end
+
+AuthenticatedUser(subject, provider, username, scopes, claims) =
+    AuthenticatedUser(subject, provider, username, scopes, claims, false)
 
 function Base.show(io::IO, user::AuthenticatedUser)
     name = isnothing(user.username) ? user.subject : user.username
@@ -50,7 +57,8 @@ end
     OAuthConfig(; issuer::String, audience::String,
                  required_scopes::Vector{String}=String[],
                  jwks_uri::Union{String,Nothing}=nothing,
-                 introspection_endpoint::Union{String,Nothing}=nothing)
+                 introspection_endpoint::Union{String,Nothing}=nothing,
+                 require_subject::Bool=false)
 
 Configure OAuth 2.0 token validation for an MCP server.
 
@@ -60,6 +68,11 @@ Configure OAuth 2.0 token validation for an MCP server.
 - `required_scopes::Vector{String}`: Scopes required to access the server
 - `jwks_uri::Union{String,Nothing}`: URL to fetch JSON Web Key Set for JWT validation
 - `introspection_endpoint::Union{String,Nothing}`: Token introspection endpoint URL
+- `require_subject::Bool`: Refuse a token that names no subject (no `sub` claim; for
+  introspection, neither `sub` nor `username`). With the default `false` such a token is
+  accepted with the subject `"unknown"`, which every such token shares: their callers are
+  one owner for tasks and for anything else bound to the caller. Set it to `true` on a
+  server that more than one caller reaches with such tokens.
 """
 Base.@kwdef struct OAuthConfig
     issuer::String
@@ -67,7 +80,13 @@ Base.@kwdef struct OAuthConfig
     required_scopes::Vector{String} = String[]
     jwks_uri::Union{String,Nothing} = nothing
     introspection_endpoint::Union{String,Nothing} = nothing
+    require_subject::Bool = false
 end
+
+# The five-field positional form of 0.7.1 and earlier. Untyped on purpose: the
+# positional constructor Julia generated then also converted its arguments.
+OAuthConfig(issuer, audience, required_scopes, jwks_uri, introspection_endpoint) =
+    OAuthConfig(issuer, audience, required_scopes, jwks_uri, introspection_endpoint, false)
 
 function Base.show(io::IO, config::OAuthConfig)
     print(io, "OAuthConfig(issuer=", config.issuer, ", audience=", config.audience, ")")
@@ -198,7 +217,8 @@ Check whether `user` is in the allowlist, by username then by subject.
 Username matching honors `case_insensitive` (default `true`) because identity providers
 vary or normalize username case (e.g. Keycloak lowercases GitHub logins). The opaque
 OAuth `subject` is ALWAYS matched exactly — case-folding a stable identifier could
-collide two distinct principals.
+collide two distinct principals. A `username` that is only the token's display name
+(`username_is_display_name`) matches nothing: whoever holds the account chooses it.
 
 # Arguments
 - `user::AuthenticatedUser`: The authenticated user
@@ -210,7 +230,7 @@ collide two distinct principals.
 """
 function check_allowlist(user::AuthenticatedUser, allowlist::Set{String};
                          case_insensitive::Bool=true)
-    if !isnothing(user.username)
+    if !isnothing(user.username) && !user.username_is_display_name
         if case_insensitive
             uname = lowercase(user.username)
             any(entry -> lowercase(entry) == uname, allowlist) && return true

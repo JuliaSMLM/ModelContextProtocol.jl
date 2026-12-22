@@ -62,6 +62,10 @@ Tool parameters are defined using the `ToolParameter` struct:
   `Mcp-Param-<suffix>` request header, which the server validates against the body — see
   [The Modern Era](modern.md)
 
+A call that leaves out a required argument is answered with an error result naming it,
+and the handler does not run. The same holds for the top-level `required` list of an
+`input_schema`. Argument *types* are not checked: a handler that depends on one checks it.
+
 ## Complex Input Schemas
 
 For tools requiring arrays, enums, nested objects, or other advanced JSON Schema features, use `input_schema` instead of `parameters`. When `input_schema` is provided, the `parameters` field is ignored.
@@ -290,6 +294,12 @@ safe_tool = MCPTool(
 )
 ```
 
+When a handler throws, the client is sent the text of `error("...")`, of an
+`ArgumentError` and of a failed `@assert`, because those are written to be read. Of any
+other exception it is sent only the type's name: a `MethodError` shows every argument of
+the failed call, and a web client's error shows the request with its keys. The full
+exception goes to the server's log (standard error).
+
 ## Structured Output
 
 Declare an `output_schema` and return machine-readable results in `structuredContent`
@@ -355,8 +365,11 @@ MCPTool(
 )
 ```
 
-`send_progress` emits `notifications/progress` (over stdout for stdio, over the SSE
-stream for HTTP) and is a safe no-op when the client did not send a `progressToken`.
+`send_progress` emits `notifications/progress` (over stdout for stdio, on the request's
+own reply stream for HTTP) and is a safe no-op when the client did not send a
+`progressToken`. It may be called from a Julia task the handler starts; over HTTP a
+message sent after the request has been answered is dropped, and the call returns
+`false`.
 The context also exposes `ctx.authenticated_user` and `ctx.request_id`. Plain
 one-argument handlers keep working unchanged.
 
@@ -447,13 +460,19 @@ What the server handles for you:
   `tasks/list` is withheld there (per the spec's security guidance). With HTTP auth
   enabled, tasks are bound to the authenticated principal: other principals cannot
   see, poll, fetch, or cancel them.
-- `notifications/tasks/status` — optional status-change notifications, delivered over
-  the transport-correct channel (stdout for stdio, the SSE stream for HTTP).
+- `notifications/tasks/status` — optional status-change notifications, sent on stdio.
+  Over HTTP they are not sent: the only stream left for a background task is the
+  standalone `GET` stream, which every connected client may read, so a client would
+  receive another caller's task id and status message. Poll `tasks/get` there.
 
-Task records are retained for the requested `ttl` (clamped to a server maximum of one
-hour; default five minutes) and swept after expiry. Progress notifications keep
-working inside task handlers — the `progressToken` from the original call stays valid
-for the task's lifetime.
+A task's result is kept for the requested `ttl` (clamped to a server maximum of one hour;
+default five minutes) *after the task finishes*, however long it ran, and swept after
+that. The `ttl` a task reports counts from its creation, as the protocol defines it, so it
+grows by the time the task ran. On stdio, progress notifications
+keep working inside task handlers — the `progressToken` from the original call stays
+valid for the task's lifetime. Over HTTP a background task sends none, for the same
+reason as its status notifications, and the log records its handler writes go to the
+server's own log, not to clients.
 
 !!! note "Experimental"
     Tasks are experimental in the MCP spec and may evolve in future protocol

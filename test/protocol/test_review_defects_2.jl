@@ -296,9 +296,9 @@ end
             notified = post("""{"jsonrpc":"2.0","method":"initialize","params":{}}""")
             @test HTTP.header(notified, "Mcp-Session-Id", "") == ""
             @test transport.session_id == session
-            # A later accepted initialize is given the session that exists, as before
+            # Another client's initialize starts a session of its own
             again = post("""{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
-            @test HTTP.header(again, "Mcp-Session-Id", "") == session
+            @test !(HTTP.header(again, "Mcp-Session-Id", "") in ("", session))
         finally
             server.active = false
             ModelContextProtocol.close(transport)

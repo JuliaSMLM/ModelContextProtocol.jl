@@ -7,12 +7,58 @@ using Sockets: IPv4, IPv6, TCPSocket
 using Base64: base64decode
 
 """
-    QueuedHttpRequest(id, body, user, param_headers=nothing)
+    HttpSession(owner; starting::Bool=false)
+
+One legacy client's session: a client that sent `initialize` has its own negotiated
+version, resource subscriptions, log level and notification stream.
+
+# Fields
+- `id::String`: The `Mcp-Session-Id` the client is given
+- `owner::Union{String,Nothing}`: Who opened it (`principal_identity`), or `nothing`
+  without authentication. A request signed in as someone else does not get the session
+- `state::ServerState`: The session's state
+- `notifications::Channel{String}`: Messages waiting for the session's `GET` stream.
+  Unbounded with a soft cap: that stream is optional, and a full bounded channel would
+  stall the single server loop
+- `last_used::Float64`: When a request last used it
+- `named::Bool`: Whether its client has sent the id: such a client is known to use it
+- `started::Float64`: When the server accepted its `initialize`
+- `confirmed::Bool`: Whether a client that leaves its id out completed the handshake for it
+- `streams::Int`: How many `GET` streams deliver its messages
+- `starting::Bool`: Whether it waits for the server to accept the `initialize` that
+  carries it
+"""
+mutable struct HttpSession
+    const id::String
+    const owner::Union{String,Nothing}
+    const state::ServerState
+    const notifications::Channel{String}
+    last_used::Float64
+    named::Bool
+    started::Float64
+    confirmed::Bool
+    streams::Int
+    starting::Bool
+end
+
+function HttpSession(owner; starting::Bool=false)
+    state = ServerState()
+    state.running = true  # the loop that will process its requests
+    HttpSession(generate_session_id(), owner, state, Channel{String}(Inf), time(), false, time(), false, 0, starting)
+end
+
+# Sessions kept at most. Past it the one unused for longest is dropped; its client is
+# answered 404 and starts a new one
+const MAX_HTTP_SESSIONS = 1000
+
+"""
+    QueuedHttpRequest(id, body, user, param_headers=nothing, session=nothing)
 
 Envelope for a request on the HTTP work queue. Carries the per-request
 authenticated `user` (or `nothing`) and the request's `Mcp-Param-*` custom
 headers (SEP-2243 parameter mirroring; `nothing` for messages that carry none)
-from the concurrent connection handler to the single server loop, so per-request
+and the legacy `session` it belongs to (for an `initialize`, the one it starts when the
+server accepts it) from the concurrent connection handler to the single server loop, so per-request
 context travels with the request rather than via shared transport state.
 """
 struct QueuedHttpRequest
@@ -20,8 +66,10 @@ struct QueuedHttpRequest
     body::String
     user::Union{AuthenticatedUser,Nothing}
     param_headers::Union{Nothing,Dict{String,Any}}
+    session::Union{HttpSession,Nothing}
 end
-QueuedHttpRequest(id, body, user) = QueuedHttpRequest(id, body, user, nothing)
+QueuedHttpRequest(id, body, user, param_headers=nothing) =
+    QueuedHttpRequest(id, body, user, param_headers, nothing)
 
 """
     HttpTransport(; host::String="127.0.0.1", port::Int=8080, endpoint::String="/",
@@ -48,6 +96,8 @@ protection); a deployment behind a reverse proxy adds its public hostname to
 - `request_queue::Channel{QueuedHttpRequest}`: Queue for incoming requests (id, body, auth user)
 - `response_channels::Dict{String,Channel{Tuple{Symbol,String}}}`: Per-request response
   routes carrying `(:notification, json)` entries followed by one `(:response, json)`
+- `sessions::Dict{String,HttpSession}`: The legacy clients' sessions by id
+- `session_id::Union{String,Nothing}`: The id of the first session, or `nothing` before it
 - `allowed_origins::Vector{String}`: Origins accepted by the DNS-rebinding guard (exact match)
 - `allowed_hosts::Vector{String}`: Extra Host-header hostnames accepted by the DNS-rebinding guard
 """
@@ -66,7 +116,9 @@ mutable struct HttpTransport <: Transport
     current_request_id::Union{String,Nothing}
     current_request_auth::Union{AuthenticatedUser,Nothing}  # Auth user of the message just read; set in the single server loop, never across connections
     current_request_param_headers::Union{Nothing,Dict{String,Any}}  # Mcp-Param-* headers of the message just read (SEP-2243); same single-loop discipline
-    session_id::Union{String,Nothing}  # Session management
+    current_session::Union{HttpSession,Nothing}  # Session of the message just read; same single-loop discipline
+    sessions::Dict{String,HttpSession}  # legacy sessions by id (guarded by channels_lock)
+    session_id::Union{String,Nothing}  # id of the first session
     session_required::Bool  # Whether session is required after init
     protocol_version::String  # MCP protocol version
     event_counter::Int64  # SSE event IDs
@@ -114,6 +166,8 @@ mutable struct HttpTransport <: Transport
             nothing,  # current_request_id
             nothing,  # current_request_auth
             nothing,  # current_request_param_headers
+            nothing,  # current_session
+            Dict{String,HttpSession}(),
             nothing,  # No session initially
             session_required,
             protocol_version,
@@ -331,7 +385,148 @@ function format_sse_event(data::String; event::Union{String,Nothing}=nothing, id
 end
 
 """
-    handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream_id::String)
+    session_owner(user) -> Union{String,Nothing}
+
+Who a session belongs to: the identity tasks use, or `nothing` without authentication.
+"""
+session_owner(user)::Union{String,Nothing} = user === nothing ? nothing : principal_identity(user)
+
+"""
+    unnamed_session(transport::HttpTransport, owner) -> Union{HttpSession,Nothing}
+
+The session of a client that leaves its id out: the newest of `owner`'s whose client has
+never sent its id either, and of those rather one whose handshake was completed (see
+[`confirm_unnamed!`](@ref)) than one that was only started, as an availability check does.
+Clients that never send an id share a session, as they always have; one that does is kept
+apart from them. Caller must hold `channels_lock`.
+"""
+function unnamed_session(transport::HttpTransport, owner)::Union{HttpSession,Nothing}
+    own = [s for s in values(transport.sessions) if s.owner == owner && !s.named]
+    isempty(own) ? nothing : argmax(s -> (s.confirmed, s.started), own)
+end
+
+"""
+    confirm_unnamed!(transport::HttpTransport, user) -> Nothing
+
+Take note of a `notifications/initialized` without a session id: the newest session with
+no known client is now the one such clients use. It takes over the resource subscriptions
+and log level of the one they used before, which a client that connects again keeps.
+"""
+function confirm_unnamed!(transport::HttpTransport, user)
+    owner = session_owner(user)
+    lock(transport.channels_lock) do
+        before = unnamed_session(transport, owner)
+        before === nothing && return
+        newest = argmax(s -> s.started, [s for s in values(transport.sessions) if s.owner == owner && !s.named])
+        newest.confirmed && return
+        newest.confirmed = true
+        if before.confirmed && before !== newest
+            newest.state.wire_subscriptions = union(newest.state.wire_subscriptions, before.state.wire_subscriptions)
+            newest.state.log_level === nothing && (newest.state.log_level = before.state.log_level)
+        end
+    end
+    nothing
+end
+
+"""
+    find_session(transport::HttpTransport, session_id::AbstractString, user)
+        -> Union{HttpSession,Nothing,Symbol}
+
+Find the legacy session a request belongs to.
+
+# Arguments
+- `transport::HttpTransport`: The transport
+- `session_id::AbstractString`: The request's `Mcp-Session-Id`, or `""`
+- `user`: The authenticated user, or `nothing`
+
+# Returns
+- `Union{HttpSession,Nothing,Symbol}`: The session; `nothing` when no client has
+  initialized yet; `:unknown` when the id names no session of this user; `:missing` when
+  an id is required and absent. For a request without an id see [`unnamed_session`](@ref);
+  when that finds none, the request gets a session of its own that lasts only for it: it
+  must not read or change a session that is another client's
+"""
+function find_session(transport::HttpTransport, session_id::AbstractString, user)
+    owner = session_owner(user)
+    lock(transport.channels_lock) do
+        found = if !isempty(session_id)
+            session = get(transport.sessions, session_id, nothing)
+            (session === nothing || session.owner != owner) && return :unknown
+            session.named = true
+            session
+        elseif isempty(transport.sessions)
+            return nothing
+        elseif transport.session_required
+            return :missing
+        else
+            something(unnamed_session(transport, owner), HttpSession(owner))
+        end
+        found.last_used = time()
+        found
+    end
+end
+
+"""
+    register_session!(transport::HttpTransport, session::HttpSession) -> Nothing
+
+Start `session`: from now on its id is accepted. Past `MAX_HTTP_SESSIONS` one is dropped:
+of the owner with the most, the one unused for longest, an open `GET` stream counting as
+use. A user who starts many sessions so loses their own and nobody else's.
+"""
+function register_session!(transport::HttpTransport, session::HttpSession)
+    lock(transport.channels_lock) do
+        session.starting = false
+        if length(transport.sessions) >= MAX_HTTP_SESSIONS
+            counts = Dict{Union{String,Nothing},Int}()
+            for s in values(transport.sessions)
+                counts[s.owner] = get(counts, s.owner, 0) + 1
+            end
+            owner = argmax(o -> counts[o], keys(counts))
+            oldest = argmin(s -> (s.streams > 0, s.last_used),
+                            [s for s in values(transport.sessions) if s.owner == owner])
+            delete!(transport.sessions, oldest.id)
+            Base.close(oldest.notifications)
+        end
+        session.started = time()
+        transport.sessions[session.id] = session
+        transport.session_id === nothing && (transport.session_id = session.id)
+    end
+    nothing
+end
+
+is_registered(transport::HttpTransport, session) = session isa HttpSession &&
+    lock(() -> haskey(transport.sessions, session.id), transport.channels_lock)
+
+"""
+    stream_session(transport::HttpTransport, user) -> Union{HttpSession,Nothing}
+
+The session a `GET` stream opened without an id belongs to (see
+[`unnamed_session`](@ref)), or `nothing` while there is none: such a stream may be opened
+before its client initializes. Once found, a stream stays with its session.
+"""
+stream_session(transport::HttpTransport, user) =
+    lock(() -> unnamed_session(transport, session_owner(user)), transport.channels_lock)
+
+"""
+    watch_peer(stream::HTTP.Stream) -> Threads.Atomic{Bool}
+
+Watch the connection of a `GET` stream and return a flag that is set once the client has
+gone. Such a request has no body, so the only thing its connection can still report is
+its end; writing alone notices a closed connection only after a message was lost to it.
+"""
+function watch_peer(stream::HTTP.Stream)::Threads.Atomic{Bool}
+    gone = Threads.Atomic{Bool}(false)
+    @async try
+        eof(stream.stream.io) && (gone[] = true)
+    catch
+        gone[] = true
+    end
+    gone
+end
+
+"""
+    handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream_id::String;
+                      session=nothing, user=nothing)
 
 Handle a Server-Sent Events connection for notifications and streaming responses.
 
@@ -339,11 +534,14 @@ Handle a Server-Sent Events connection for notifications and streaming responses
 - `transport::HttpTransport`: The transport instance
 - `stream::HTTP.Stream`: The HTTP stream
 - `stream_id::String`: Unique identifier for this SSE stream
+- `session`: The legacy session the client named, or `nothing`
+- `user`: The authenticated user, or `nothing`
 
 # Returns
 - `Nothing`
 """
-function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream_id::String)
+function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream_id::String;
+                           session=nothing, user=nothing)
     request = stream.message
     
     # Check for Last-Event-ID header for resumption
@@ -375,7 +573,11 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
     
     # Store the SSE stream
     transport.sse_streams[stream_id] = stream
-    
+    client_gone = watch_peer(stream)
+    last_write = time()
+    count_stream!(s, n) = lock(() -> (s.streams += n), transport.channels_lock)
+    session === nothing || count_stream!(session, 1)
+
     try
         # Keep connection alive and send notifications.
         #
@@ -387,10 +589,21 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
         # `close(::Transport)` rather than `Base.close` — a MethodError on the first
         # iteration that the catch below swallowed, dropping the stream. Regression
         # test: "SSE notification delivery (issue #71 regression)".)
-        while transport.connected && isopen(stream)
-            ch = transport.notification_queue
+        while transport.connected && isopen(stream) && !client_gone[]
+            if session === nothing
+                session = stream_session(transport, user)
+                session === nothing || count_stream!(session, 1)
+            end
+            # Without a session, what the server sends before any client initialized
+            ch = session === nothing ? transport.notification_queue : session.notifications
             if !isready(ch)
-                isopen(ch) || break  # queue closed and drained: shutting down
+                isopen(ch) || break  # the session was dropped, or the server is stopping
+                # A client that vanished without closing is noticed only by writing
+                if time() - last_write >= transport.sse_keepalive_secs
+                    write(stream, ": keepalive\n\n")
+                    Base.flush(stream)
+                    last_write = time()
+                end
                 sleep(0.01)
                 continue
             end
@@ -404,11 +617,13 @@ function handle_sse_stream(transport::HttpTransport, stream::HTTP.Stream, stream
             )
             write(stream, event)
             Base.flush(stream)
+            last_write = time()
         end
     catch e
         @debug "SSE stream closed" stream_id=stream_id error=e
     finally
         # Clean up
+        session === nothing || count_stream!(session, -1)
         delete!(transport.sse_streams, stream_id)
     end
 end
@@ -1036,6 +1251,45 @@ function serves_resource_metadata(transport::HttpTransport, path::AbstractString
 end
 
 """
+    session_version(transport::HttpTransport, session) -> String
+
+The protocol version to state in a legacy reply: the one the session negotiated.
+"""
+function session_version(transport::HttpTransport, session)::String
+    session === nothing && return transport.protocol_version
+    something(session.state.protocol_version, transport.protocol_version)
+end
+
+"""
+    set_session_headers!(stream::HTTP.Stream, transport::HttpTransport, session) -> Nothing
+
+Set a legacy reply's `MCP-Protocol-Version`, and its `Mcp-Session-Id` when the request
+belongs to a session that has started.
+"""
+function set_session_headers!(stream::HTTP.Stream, transport::HttpTransport, session)
+    HTTP.setheader(stream, "MCP-Protocol-Version" => session_version(transport, session))
+    is_registered(transport, session) && HTTP.setheader(stream, "Mcp-Session-Id" => session.id)
+    nothing
+end
+
+"""
+    refuse_session(stream::HTTP.Stream, reason::Symbol) -> Nothing
+
+Answer a request whose session id is `:missing` (400) or `:unknown` (404, on which a
+client starts a new session: the server may have restarted since).
+"""
+function refuse_session(stream::HTTP.Stream, reason::Symbol)
+    status, message = reason === :missing ? (400, "Session ID required") : (404, "Invalid session")
+    HTTP.setstatus(stream, status)
+    HTTP.setheader(stream, "Content-Type" => "application/json")
+    write_response!(stream, JSON3.write(Dict(
+        "jsonrpc" => "2.0",
+        "error" => Dict("code" => -32000, "message" => message),
+        "id" => nothing
+    )))
+end
+
+"""
     handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
 Handle incoming HTTP requests following the Streamable HTTP specification.
@@ -1140,11 +1394,19 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         end
         accept_header = HTTP.header(request, "Accept", "")
         if contains(accept_header, "text/event-stream")
+            session = find_session(transport, HTTP.header(request, "Mcp-Session-Id", ""), authenticated_user)
+            if session isa Symbol
+                refuse_session(stream, session)
+                return nothing
+            end
+            # Without an id the stream follows its user's session (see session_queue)
+            isempty(HTTP.header(request, "Mcp-Session-Id", "")) && (session = nothing)
+
             # Generate unique stream ID
             stream_id = string(uuid4())
 
             # Handle SSE stream
-            handle_sse_stream(transport, stream, stream_id)
+            handle_sse_stream(transport, stream, stream_id; session=session, user=authenticated_user)
         else
             # Return health check response for plain GET requests (no Accept:
             # text/event-stream); allows clients like Claude Code to health-check.
@@ -1362,7 +1624,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 code, message, data = failure
                 err = Dict{String,Any}("code" => code, "message" => message)
                 data === nothing || (err["data"] = data)
-                error_response = JSON3.write(Dict{String,Any}(
+                error_response = wire_json(Dict{String,Any}(
                     "jsonrpc" => "2.0",
                     "error" => err,
                     "id" => req_id
@@ -1385,7 +1647,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # response route.
         if parsed_msg !== nothing && get(parsed_msg, "method", "") == "subscriptions/listen" &&
            !is_notification && !accepts_sse(accept_header)
-            error_response = JSON3.write(Dict{String,Any}(
+            error_response = wire_json(Dict{String,Any}(
                 "jsonrpc" => "2.0",
                 "error" => Dict{String,Any}(
                     "code" => ErrorCodes.INVALID_REQUEST,
@@ -1420,39 +1682,21 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # sessions, so a stateless request without a legacy session ID must not be
         # rejected (and never mints one). server/discover is modern-only, so it is
         # exempt too.
-        if !is_initialize && !is_modern && !is_discover
-            # After initialization, session may be required
-            if transport.session_required && !isnothing(transport.session_id) && isempty(session_id)
-                @debug "Missing required session ID"
-                HTTP.setstatus(stream, 400)  # 400 Bad Request per spec
-                HTTP.setheader(stream, "Content-Type" => "application/json")
-                error_response = JSON3.write(Dict(
-                    "jsonrpc" => "2.0",
-                    "error" => Dict(
-                        "code" => -32000,
-                        "message" => "Session ID required"
-                    ),
-                    "id" => nothing
-                ))
-                write_response!(stream, error_response)
-                return nothing
-            end
-
-            # Validate provided session ID
-            if !isempty(session_id) && !isnothing(transport.session_id) && session_id != transport.session_id
-                @debug "Invalid session ID" provided=session_id expected=transport.session_id
-                HTTP.setstatus(stream, 401)  # 401 Unauthorized for invalid authentication
-                HTTP.setheader(stream, "Content-Type" => "application/json")
-                error_response = JSON3.write(Dict(
-                    "jsonrpc" => "2.0",
-                    "error" => Dict(
-                        "code" => -32000,
-                        "message" => "Invalid session"
-                    ),
-                    "id" => nothing
-                ))
-                write_response!(stream, error_response)
-                return nothing
+        session = nothing
+        if !is_modern && !is_discover && !claims_modern
+            if is_initialize && !is_notification
+                # A client that names its session initializes that one again; any other
+                # starts a session of its own
+                session = isempty(session_id) ? nothing : find_session(transport, session_id, authenticated_user)
+                session isa HttpSession || (session = HttpSession(session_owner(authenticated_user); starting = true))
+            elseif !is_initialize
+                is_notification && isempty(session_id) && get(parsed_msg, "method", "") == "notifications/initialized" &&
+                    confirm_unnamed!(transport, authenticated_user)
+                session = find_session(transport, session_id, authenticated_user)
+                if session isa Symbol
+                    refuse_session(stream, session)
+                    return nothing
+                end
             end
         end
 
@@ -1474,12 +1718,8 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 (modern_version !== nothing && modern_version in MODERN_PROTOCOL_VERSIONS) &&
                     HTTP.setheader(stream, "MCP-Protocol-Version" => modern_version)
             else
-                HTTP.setheader(stream, "MCP-Protocol-Version" => transport.protocol_version)
-                # An initialize sent as a notification is not a handshake: its
-                # sender is not told the id of a session another client started
-                if !isnothing(transport.session_id) && !legacy_initialize
-                    HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
-                end
+                # An initialize sent as a notification is not a handshake and has no session
+                set_session_headers!(stream, transport, session)
             end
             HTTP.setheader(stream, "Content-Length" => "0")
             # No body for 202 Accepted per spec
@@ -1487,7 +1727,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
 
             # Queue legacy notifications for processing; drop modern-marked ones
             if !claims_modern
-                put!(transport.request_queue, QueuedHttpRequest("notification-" * string(uuid4()), body, authenticated_user))
+                put!(transport.request_queue, QueuedHttpRequest("notification-" * string(uuid4()), body, authenticated_user, nothing, session))
             else
                 @debug "Dropping modern-marked notification (no client notifications in the modern era)"
             end
@@ -1525,7 +1765,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
         # Queue the request for processing (with its SEP-2243 Mcp-Param-* headers,
         # validated against the tool schema at dispatch)
         put!(transport.request_queue, QueuedHttpRequest(request_id, body, authenticated_user,
-                                                        collect_param_headers(request)))
+                                                        collect_param_headers(request), session))
 
         # Deliver the response. Per Streamable HTTP, a request's response is either a
         # single JSON object or an SSE stream scoped to this request carrying
@@ -1548,20 +1788,6 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
             end
 
             if kind === :response
-                # An initialize the server accepted starts the session, if none
-                # exists yet. One it refused starts none and is not told the id of
-                # a session another client started.
-                refused_initialize = false
-                if legacy_initialize
-                    if is_result_response(payload)
-                        if isnothing(transport.session_id)
-                            transport.session_id = generate_session_id()
-                            @debug "Generated session ID" session_id=transport.session_id
-                        end
-                    else
-                        refused_initialize = true
-                    end
-                end
                 # Plain JSON response. Modern responses map protocol errors to HTTP
                 # statuses (404 for -32601, 400 for -32020/-32021/-32022), echo the
                 # request's own protocol version, and never carry a session header
@@ -1572,10 +1798,9 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 if is_modern
                     HTTP.setheader(stream, "MCP-Protocol-Version" => something(modern_version, transport.protocol_version))
                 else
-                    HTTP.setheader(stream, "MCP-Protocol-Version" => transport.protocol_version)
-                    if !isnothing(transport.session_id) && !refused_initialize
-                        HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
-                    end
+                    # The server loop registered the session of an initialize it accepted;
+                    # one it refused has none, and its client is given no id
+                    set_session_headers!(stream, transport, session)
                 end
                 write_response!(stream, payload)
             else
@@ -1587,10 +1812,7 @@ function handle_request(transport::HttpTransport, stream::HTTP.Stream)
                 if is_modern
                     HTTP.setheader(stream, "MCP-Protocol-Version" => something(modern_version, transport.protocol_version))
                 else
-                    HTTP.setheader(stream, "MCP-Protocol-Version" => transport.protocol_version)
-                    if !isnothing(transport.session_id)
-                        HTTP.setheader(stream, "Mcp-Session-Id" => transport.session_id)
-                    end
+                    set_session_headers!(stream, transport, session)
                 end
                 HTTP.startwrite(stream)
                 last_write = time()
@@ -1768,7 +1990,10 @@ function close(transport::HttpTransport)::Nothing
     # GET SSE writer waiting on it)
     Base.close(transport.request_queue)
     Base.close(transport.notification_queue)
-    
+    for session in lock(() -> collect(values(transport.sessions)), transport.channels_lock)
+        Base.close(session.notifications)
+    end
+
     # Stop server
     if !isnothing(transport.server)
         try
@@ -1832,6 +2057,7 @@ function read_message(transport::HttpTransport)::Union{String,Nothing}
             transport.current_request_id = env.id
             transport.current_request_auth = env.user
             transport.current_request_param_headers = env.param_headers
+            transport.current_session = env.session
 
             return env.body
         end
@@ -1863,6 +2089,12 @@ function write_message(transport::HttpTransport, message::String)::Nothing
         return nothing
     end
     
+    # An initialize the server accepted starts its session, before its client is told
+    # the id
+    session = transport.current_session
+    session !== nothing && session.starting && is_result_response(message) &&
+        register_session!(transport, session)
+
     # Get the current request ID
     if isdefined(transport, :current_request_id) && !isnothing(transport.current_request_id)
         request_id = transport.current_request_id
@@ -1970,23 +2202,32 @@ function deliver_notification(transport::HttpTransport, route, message::String):
 end
 
 """
-    deliver_log_notification(transport::HttpTransport, route, message::String) -> Bool
+    deliver_log_notification(transport::HttpTransport, route, message::String;
+                             drop_oldest::Bool=false) -> Bool
 
-Push a request-scoped log notification onto the request's response stream. Unlike
+Push a request-scoped log or progress notification onto the request's response stream. Unlike
 `deliver_notification`, backlog pressure NEVER closes the channel — the request's
 final response still has to travel it, and load-shedding it away because a stalled
-client let log records pile up would destroy the response. Past the cap the record
-is simply dropped (`false`), sending it to the logger's fallback stream instead.
+client let messages pile up would destroy the response. Past the cap the message
+is simply dropped (`false`); a log record then goes to the logger's fallback stream. With
+`drop_oldest` the message waiting longest is dropped in its place: of progress messages
+the latest is the one that counts.
 """
-function deliver_log_notification(transport::HttpTransport, route, message::String)::Bool
+function deliver_log_notification(transport::HttpTransport, route, message::String;
+                                  drop_oldest::Bool=false)::Bool
     route === nothing && return false
     channel = lock(transport.channels_lock) do
         get(transport.response_channels, route, nothing)
     end
     channel === nothing && return false
     if Base.n_avail(channel) >= NOTIFICATION_QUEUE_SOFTCAP
-        @debug "Request log backlog full; dropping log notification" route
-        return false
+        @debug "Request log backlog full; dropping a notification" route
+        drop_oldest || return false
+        lock(channel) do
+            isready(channel) || return
+            oldest = take!(channel)
+            oldest[1] === :notification || put!(channel, oldest)  # never the reply itself
+        end
     end
     try
         put!(channel, (:notification, message))
@@ -2022,7 +2263,48 @@ in request headers) to the version negotiated during `initialize`, so per-reques
 headers echo what the initialize response returned.
 """
 function set_negotiated_version!(transport::HttpTransport, version::String)
-    transport.protocol_version = version
+    # A session's version is in its own state (see session_version)
+    transport.current_session === nothing && (transport.protocol_version = version)
+    nothing
+end
+
+function request_session_state(transport::HttpTransport, state)
+    session = transport.current_session
+    session === nothing ? state : session.state
+end
+
+function legacy_sessions(transport::HttpTransport, state)
+    sessions = lock(() -> collect(values(transport.sessions)), transport.channels_lock)
+    isempty(sessions) && return Any[(state, nothing)]
+    Any[(s.state, s) for s in sessions]
+end
+
+function send_session_notification(transport::HttpTransport, session, notification::String)::Nothing
+    transport.connected || return nothing
+    enqueue_notification(transport, session === nothing ? transport.notification_queue : session.notifications,
+                         notification)
+end
+
+ambient_delivery(transport::HttpTransport) =
+    lock(() -> length(transport.sessions) <= 1, transport.channels_lock)
+
+"""
+    enqueue_notification(transport::HttpTransport, queue::Channel{String}, notification::String) -> Nothing
+
+Queue a message for a session's `GET` stream. The queue is unbounded (`put!` must never
+block the single server loop, and the stream that empties it is optional), so past a soft
+cap new messages are dropped.
+"""
+function enqueue_notification(::HttpTransport, queue::Channel{String}, notification::String)::Nothing
+    try
+        if Base.n_avail(queue) >= NOTIFICATION_QUEUE_SOFTCAP
+            @debug "Notification queue full (no SSE consumer?); dropping notification"
+            return nothing
+        end
+        put!(queue, notification)
+    catch e
+        @debug "Failed to queue notification" error=e
+    end
     nothing
 end
 
@@ -2068,61 +2350,14 @@ function send_notification(transport::HttpTransport, notification::String)::Noth
         end
     end
 
-    # Out-of-band delivery: the standalone GET SSE notification stream. The queue is
-    # unbounded (put! must never block the single server loop — the GET consumer is
-    # optional per spec and may simply not exist), so enforce a soft cap here by
-    # dropping new notifications once too many are pending.
-    try
-        if Base.n_avail(transport.notification_queue) >= NOTIFICATION_QUEUE_SOFTCAP
-            @debug "Notification queue full (no SSE consumer?); dropping notification"
-            return nothing
-        end
-        put!(transport.notification_queue, notification)
-    catch e
-        @debug "Failed to queue notification" error=e
+    # Out-of-band delivery: the standalone GET stream. With several clients connected a
+    # message that belongs to no request is nobody's, so it goes to none of them
+    queue = lock(transport.channels_lock) do
+        length(transport.sessions) > 1 ? nothing :
+            isempty(transport.sessions) ? transport.notification_queue :
+            only(values(transport.sessions)).notifications
     end
-
-    nothing
-end
-
-"""
-    broadcast_to_sse(transport::HttpTransport, message::String; event::String="message") -> Nothing
-
-Broadcast a message immediately to all SSE streams.
-
-# Arguments
-- `transport::HttpTransport`: The transport instance
-- `message::String`: The message to broadcast
-- `event::String`: The event type (default: "message")
-
-# Returns
-- `Nothing`
-"""
-function broadcast_to_sse(transport::HttpTransport, message::String; event::String="message")::Nothing
-    if isempty(transport.sse_streams)
-        return nothing
-    end
-    
-    transport.event_counter += 1
-    sse_event = format_sse_event(
-        message,
-        event=event,
-        id=transport.event_counter
-    )
-    
-    # Send to all SSE streams
-    for (stream_id, stream) in transport.sse_streams
-        try
-            write(stream, sse_event)
-            Base.flush(stream)
-        catch e
-            @debug "Failed to write to SSE stream" stream_id=stream_id error=e
-            # Remove dead streams
-            delete!(transport.sse_streams, stream_id)
-        end
-    end
-    
-    nothing
+    queue === nothing ? nothing : enqueue_notification(transport, queue, notification)
 end
 
 """
@@ -2172,6 +2407,11 @@ preflight.
 function pending_param_headers(transport::HttpTransport)::Union{Nothing,Dict{String,Any}}
     return transport.current_request_param_headers
 end
+
+# Unrequested messages go to the standalone GET stream. Every connected client may
+# read it, it has no owner, and each message goes to one reader: a client would
+# receive another caller's task id, status message and progress text.
+task_pushes_allowed(::HttpTransport) = false
 
 """
     is_auth_enabled(transport::HttpTransport) -> Bool

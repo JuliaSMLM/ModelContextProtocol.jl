@@ -379,11 +379,13 @@ end
   set on modern requests, with `ctx.state.protocol_version`, set on legacy sessions).
 - `send_progress(ctx, progress; total, message)` is a safe no-op (returns `false`) when the
   client sent no `progressToken` or no transport is connected.
-- Delivery is transport-polymorphic via `send_notification`: stdio writes to stdout
-  (responses and notifications share the stream); Streamable HTTP queues to the SSE
-  notification stream, out-of-band from the request/response channel — never call
-  `write_message` for notifications on HTTP (it routes into the calling request's
-  response channel).
+- Delivery is per transport: stdio writes to stdout (responses and notifications share
+  the stream); over Streamable HTTP progress travels on the request's own reply stream,
+  found through `ctx.route` and not through task-local storage, which a task the handler
+  starts does not inherit. A message with no route goes to the standalone `GET` stream,
+  which every connected client may read: put nothing there that belongs to one caller.
+  Never call `write_message` for notifications on HTTP (it routes into the calling
+  request's response channel).
 - `RequestContext` is intentionally NOT exported: handlers use the `ctx` value and
   exported helpers without naming the type, keeping its shape free to evolve.
 - Note: synchronous requests are processed serially by a single server loop. For long
@@ -508,7 +510,7 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
 
 ### ✅ Implemented
 
-- **Transports**: stdio; Streamable HTTP + SSE; session management (`Mcp-Session-Id`);
+- **Transports**: stdio; Streamable HTTP + SSE; one session per legacy client (`Mcp-Session-Id`, `HttpSession`);
   Origin validation, localhost-by-default, secure session IDs; JSON-RPC 2.0 with batch
   rejection per spec
 - **Version negotiation + feature gating**: `supports(version, :feature)` (merge
@@ -529,7 +531,8 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
   `tasks/get`, blocking `tasks/result` (delivered out-of-loop via
   `capture_response_route`/`deliver_response` so the serial loop stays free),
   `tasks/cancel` (terminal cancels rejected -32602), paginated `tasks/list`,
-  `notifications/tasks/status`; principal-bound under HTTP auth, `tasks/list` withheld
+  `notifications/tasks/status` (stdio only; a background task pushes nothing over HTTP);
+  bound to provider and subject under HTTP auth, `tasks/list` withheld
   on unauthenticated HTTP; capability only advertised to 2025-11-25 sessions (older
   sessions: task metadata ignored, sync execution per spec); `task_cancelled(ctx)` for
   cooperative cancellation
@@ -591,7 +594,7 @@ optional piece is not: `resources/read` providers cannot return `InputRequired`
 ### ❌ Not Yet Implemented
 
 - **OAuth Authorization Server** (token issuance — DCR, PKCE; tracked in issue #51) and
-  remaining RS hardening (per-tool scopes, SSE principal binding)
+  remaining RS hardening (scopes on resources and prompts)
 - **Legacy-era elicitation/sampling** (server-initiated requests; the modern era
   covers these via MRTR `input_required` instead — the four remaining legacy
   conformance failures are exactly this surface, a documented non-goal)

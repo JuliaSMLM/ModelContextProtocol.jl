@@ -643,7 +643,8 @@
         @test init.status == 200
         session = HTTP.header(init, "Mcp-Session-Id", "")
         @test !isempty(session)
-        @test server.legacy_state !== nothing && !server.legacy_state.initialized
+        state = transport.sessions[session].state
+        @test !state.initialized
 
         # A notification with such a marker is acknowledged and dropped, without
         # the legacy headers, and the session is not looked at (the right one,
@@ -657,7 +658,7 @@
             @test HTTP.header(r, "Mcp-Session-Id", "") == ""
         end
         sleep(0.5)
-        @test !server.legacy_state.initialized
+        @test !state.initialized
         # An ordinary notification still needs its session
         r = post(base, Dict("jsonrpc" => "2.0", "method" => "notifications/initialized"))
         @test r.status == 400
@@ -666,11 +667,11 @@
             "jsonrpc" => "2.0", "method" => "notifications/initialized"))
         @test r.status == 202
         timer = Timer(5)
-        while !server.legacy_state.initialized && isopen(timer)
+        while !state.initialized && isopen(timer)
             sleep(0.05)
         end
         Base.close(timer)
-        @test server.legacy_state.initialized
+        @test state.initialized
 
         # A request with such a marker gets the same answer with a session, without
         # one, and with a wrong one: the session is not looked at
@@ -1470,7 +1471,7 @@
         ModelContextProtocol.close(throwing_transport)
 
         # On a server that requires a session: the answer to `initialize`, the 400
-        # for a missing session id, the 401 for one the server did not give out,
+        # for a missing session id, the 404 for one the server did not give out,
         # and a request inside the session
         session_port = port + 2
         session_transport = HttpTransport(port = session_port, session_required = true)
@@ -1493,7 +1494,7 @@
         in_session_good = request("POST", "/", in_session(session), body)
         other = ModelContextProtocol.generate_session_id()
         for (status, headers, says) in (("400", accepting(session_host), "Session ID required"),
-                                        ("401", in_session(other), "Invalid session"),
+                                        ("404", in_session(other), "Invalid session"),
                                         ("200", in_session(session), "\"id\":1"))
             responses, closed, _ = exchange(expecting(headers, body)..., 0.3, in_session_good;
                                             want = 2, to = session_port)

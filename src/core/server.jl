@@ -29,6 +29,7 @@ function register!(server::Server, tool::Tool)
     # artifacts (advertised schema, validation, enforcement) cannot diverge;
     # direct mutation of server fields bypasses this like any raw mutation.
     if tool isa MCPTool
+        note_component_module!(tool.handler)
         server.tool_header_paths[tool.name] = validate_tool_headers(tool)
         # Same-name re-registration REPLACES the tool: dispatch resolves by
         # first match, so appending would leave the OLD handler active while
@@ -44,6 +45,7 @@ function register!(server::Server, tool::Tool)
 end
 
 function register!(server::Server, resource::Resource)
+    hasproperty(resource, :data_provider) && note_component_module!(resource.data_provider)
     lock(server.skills_lock) do
         # Everything under a registered skill's root is that skill's snapshot: a
         # resource there would be readable without being in the skill's manifest
@@ -57,11 +59,13 @@ function register!(server::Server, resource::Resource)
 end
 
 function register!(server::Server, prompt::MCPPrompt)
+    note_component_module!(prompt.handler)
     push!(server.prompts, prompt)
     server
 end
 
 function register!(server::Server, template::ResourceTemplate)
+    note_component_module!(template.data_provider)
     lock(server.skills_lock) do
         conflict = skill_space_conflict(skill_catalog(server).skills, template.uri_template; template = true)
         conflict === nothing || throw(ArgumentError(conflict))
@@ -202,8 +206,10 @@ function process_message(server::Server, state::ServerState, message::String;
             # Handle request. A nothing response means the handler deferred it
             # (e.g. a blocking tasks/result) — a background task will deliver the
             # response via deliver_response when ready, so the loop sends nothing.
-            response = handle_request(server, state, parsed; authenticated_user=authenticated_user,
+            handle() = handle_request(server, state, parsed; authenticated_user=authenticated_user,
                                       param_headers=param_headers)
+            response = parsed.meta.protocol_version !== nothing || parsed.meta.has_protocol_version ?
+                handle() : with_legacy_request_logs(handle, server, state)
             return isnothing(response) ? nothing : serialize_message(response)
         elseif parsed isa JSONRPCNotification
             handle_notification(RequestContext(server=server, state=state, authenticated_user=authenticated_user), parsed)
@@ -312,13 +318,17 @@ function run_server_loop(server::Server, state::ServerState)
             task_local_storage(:mcp_suppress_log_notifications, true)
             task_local_storage(:mcp_notification_route, notification_route(transport))
             try
+                # Over HTTP each client that initialized has its own session
+                session_state = request_session_state(transport, state)
+                task_local_storage(:mcp_session_state, session_state)
                 @debug "Processing message" raw=message
-                response = process_message(server, state, message; authenticated_user=pending_auth_context(transport),
+                response = process_message(server, session_state, message; authenticated_user=pending_auth_context(transport),
                                            param_headers=pending_param_headers(transport))
 
                 # Keep the transport's advertised version in sync with the negotiated one
                 # (set by handle_initialize) so e.g. HTTP response headers echo it
-                isnothing(state.protocol_version) || set_negotiated_version!(transport, state.protocol_version)
+                isnothing(session_state.protocol_version) ||
+                    set_negotiated_version!(transport, session_state.protocol_version)
 
                 if !isnothing(response)
                     @debug "Sending response" response=response
@@ -326,6 +336,7 @@ function run_server_loop(server::Server, state::ServerState)
                 end
             finally
                 task_local_storage(:mcp_notification_route, nothing)
+                task_local_storage(:mcp_session_state, nothing)
             end
         catch e
             if e isa InterruptException
@@ -359,6 +370,64 @@ function run_server_loop(server::Server, state::ServerState)
     end
     
     @debug "Server loop ended"
+end
+
+"""
+    warn_unenforced_scopes(server::Server) -> Nothing
+
+Warn about tools that declare `required_scopes` on an HTTP transport that checks no
+token, saying what happens to calls to them: with no `auth` the scopes are not checked
+and the tools run for every caller; with `disable_auth()` every caller is anonymous and
+holds no scopes, so the tools are refused. Called once by `start!`.
+
+# Arguments
+- `server::Server`: The server about to start
+
+# Returns
+- `Nothing`
+"""
+function warn_unenforced_scopes(server::Server)::Nothing
+    transport = server.transport
+    (transport isa HttpTransport && !is_auth_enabled(transport)) || return nothing
+    names = [tool.name for tool in server.tools if !isempty(tool.required_scopes)]
+    isempty(names) && return nothing
+    if transport.auth === nothing
+        @warn "Tools declare required_scopes, but this HTTP transport has no auth: the scopes are not checked and these tools run for every caller" tools=join(names, ", ")
+    else
+        @warn "Tools declare required_scopes, but auth is switched off (disable_auth()): every caller is anonymous and holds no scopes, so calls to these tools are refused" tools=join(names, ", ")
+    end
+    nothing
+end
+
+"""
+    reserve_stdout(transport) -> Function
+
+Keep standard output for the protocol while a stdio server runs. The transport goes on
+writing to the stream it holds; whatever else prints (a tool's `println`, a library, a
+subprocess) reaches standard error instead of landing between two messages.
+
+# Arguments
+- `transport`: The transport the server is about to use
+
+# Returns
+- `Function`: Call it without arguments to give standard output back. It does nothing
+  when the transport does not write to the process's standard output
+"""
+reserve_stdout(::Any) = () -> nothing
+
+function reserve_stdout(transport::StdioTransport)
+    before = Base.stdout
+    # With --color, NO_COLOR and the like, Julia wraps the stream in an IOContext
+    out = before isa IOContext ? before.io : before
+    (transport.output === before && out isa Union{Base.LibuvStream,IOStream}) || return () -> nothing
+    # `out` keeps a descriptor of its own, so it still reaches the client afterwards
+    redirect_stdout(Base.stderr isa IOContext ? Base.stderr.io : Base.stderr)
+    function ()
+        # What C code printed waits in C's own buffer: it must not come out afterwards
+        Base.Libc.flush_cstdio()
+        redirect_stdout(before)
+        nothing
+    end
 end
 
 """
@@ -404,10 +473,14 @@ function start!(server::Server; transport::Union{Transport,Nothing}=nothing)::No
     global_logger(logger)
 
     @info "Starting MCP server: $(server.config.name)"
+    warn_unenforced_scopes(server)
 
     task_queue = nothing
+    restore_stdout = () -> nothing
     try
         server.active = true
+        # On stdio, standard output carries the protocol and nothing else may be written there
+        restore_stdout = reserve_stdout(server.transport)
         # A restart after stop! (or a previous loop exit) needs a fresh
         # notifications/tasks dispatcher — its queue was closed on shutdown.
         # THIS run's queue is captured locally: the finally must close its own
@@ -446,7 +519,11 @@ function start!(server::Server; transport::Union{Transport,Nothing}=nothing)::No
         # overlapping stop!/start! may already run a fresh queue, which this
         # run's teardown must not touch.
         task_queue === nothing || Base.close(task_queue)
-        close(server.transport)
+        try
+            close(server.transport)
+        finally
+            restore_stdout()
+        end
         @info "Server stopped"
     end
 

@@ -54,7 +54,8 @@ Mutable record of one server-side task (a task-augmented request execution).
 - `status_message::Union{String,Nothing}`: Optional human-readable status detail
 - `created_at::DateTime`: UTC creation timestamp
 - `last_updated_at::DateTime`: UTC timestamp of the last status change
-- `ttl_ms::Union{Int,Nothing}`: Actual retention duration from creation; `nothing` = unlimited
+- `ttl_ms::Union{Int,Nothing}`: Actual retention duration from creation; `nothing` = unlimited.
+  It grows when the task finishes (see [`restart_retention!`](@ref))
 - `poll_interval_ms::Union{Int,Nothing}`: Suggested client polling interval
 - `principal::Union{String,Nothing}`: Authorization binding (authenticated subject), `nothing` when unauthenticated
 - `method::String`: The originating request method (e.g. "tools/call")
@@ -77,6 +78,8 @@ Mutable record of one server-side task (a task-augmented request execution).
 - `input_key_counter::Int`: Monotone counter minting `pending_inputs` keys — a key is
   never reused over the task's lifetime, even after its request is answered (SEP-2663
   key-uniqueness rule)
+- `retention_ms::Union{Int,Nothing}`: The ttl granted at creation: how long the result is
+  kept once there is one
 
 All mutation goes through the owning `TaskStore` under its lock.
 """
@@ -98,6 +101,22 @@ mutable struct TaskRecord
     cancel_requested::Threads.Atomic{Bool}
     pending_inputs::LittleDict{String,PendingTaskInput}
     input_key_counter::Int
+    const retention_ms::Union{Int,Nothing}  # the ttl granted at creation; ttl_ms grows with the time the task runs
+end
+
+"""
+    restart_retention!(record::TaskRecord, now_utc::DateTime) -> Nothing
+
+Count the task's retention from now: its ttl, which the protocol counts from creation,
+becomes the time passed so far plus the retention granted. Done when the task finishes
+and when it starts to wait for the client, so that a task that runs longer than its ttl
+still has its result, or its question, for the client to fetch. Caller must hold the
+store lock.
+"""
+function restart_retention!(record::TaskRecord, now_utc::DateTime)
+    record.retention_ms === nothing && return nothing
+    record.ttl_ms = Dates.value(now_utc - record.created_at) + record.retention_ms
+    nothing
 end
 
 """
@@ -209,7 +228,8 @@ function create_task!(store::TaskStore, method::String;
         Base.Event(),
         Threads.Atomic{Bool}(false),
         LittleDict{String,PendingTaskInput}(),
-        0
+        0,
+        ttl
     )
     lock(store.lock) do
         sweep_expired!(store)
@@ -239,6 +259,7 @@ function expire_parked_input!(store::TaskStore, record::TaskRecord,
     record.status = "failed"
     record.status_message = "The task expired while awaiting client input."
     record.last_updated_at = now_utc
+    restart_retention!(record, now_utc)  # so that its client can still learn of it
     drain_pending_inputs!(record)
     notify(record.done)
     _fire_status_change(store, record)
@@ -252,10 +273,8 @@ Delete terminal task records whose ttl has elapsed, and fail expired
 extension-era tasks still parked in `input_required` (see
 [`expire_parked_input!`](@ref) — here as a backstop; the clock-driven per-wait
 deadline timer in `task_await_input` is what guarantees the transition without
-further store activity). Once failed, such a record is terminal AND expired, so
-the next sweep deletes it — a post-expiry poll observes either the failed record
-briefly (when its own sweep is the one that just terminalized it) or
-task-not-found, timing-dependent; neither is promised. Other non-terminal
+further store activity). Once failed, such a record is kept for its granted time like
+any other that ended. Other non-terminal
 records are retained past their ttl
 (the spec permits but does not require deleting those, and their background work
 may still be running). Caller must hold `store.lock`.
@@ -349,6 +368,7 @@ function finish_task!(store::TaskStore, record::TaskRecord,
                 "The operation completed successfully."
         end
         record.last_updated_at = Dates.now(Dates.UTC)
+        restart_retention!(record, record.last_updated_at)
         # Defensive: a handler that returns while a stray child waiter is still
         # parked must not leave that waiter blocked forever
         drain_pending_inputs!(record)
@@ -373,6 +393,7 @@ function cancel_task!(store::TaskStore, record::TaskRecord)::Bool
         record.status_message = "The task was cancelled by request."
         record.cancel_requested[] = true
         record.last_updated_at = Dates.now(Dates.UTC)
+        restart_retention!(record, record.last_updated_at)
         drain_pending_inputs!(record)
         notify(record.done)
         _fire_status_change(store, record)

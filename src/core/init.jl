@@ -65,7 +65,7 @@ function scan_mcp_components(dir::String)
                     end
                 end
             catch e
-                @warn "Error processing $path: $e"
+                @warn "Error processing $path" exception=(e, catch_backtrace())
             end
         end
     end

@@ -7,6 +7,120 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- When a tool, resource, prompt or completion function throws, the client is sent the
+  exception's text only for `error("...")`, `ArgumentError` and a failed `@assert`. For
+  any other exception it is sent the name of the exception's type, and the full
+  exception goes to the server's log with its stack trace. Before, every exception was
+  written out field by field, and one that holds the server's own values sent them:
+  the arguments of the failed call, or the address and headers of a web request. To
+  tell a client more, throw `error("...")` or return a `CallToolResult` with
+  `is_error = true`.
+- A client that sets its log level to `debug` receives debug records of the server
+  author's own code and of this package's request log, and no longer those of the
+  libraries the server loads. This package's own records stay in the server's log,
+  except the one it writes for each answered request.
+- An exception attached to a log record (`@error "..." exception=(e, catch_backtrace())`)
+  is shown to a client as its type's name, with its text only for the exceptions named
+  above. The server's log has it in full whenever the record is written there.
+- An allowlist no longer matches the `name` claim of a JWT. A token without
+  `preferred_username` still gets its `name` as `AuthenticatedUser.username`, but that
+  text is chosen by the account's holder, so it admitted anyone who chose a listed
+  name. List such users by subject. The new field
+  `AuthenticatedUser.username_is_display_name` says which case it is.
+- `create_github_auth` and `GitHubOAuthValidator` take `client_id` and `client_secret`,
+  and then accept only tokens issued to that GitHub application. Without them they
+  accept a token issued to any GitHub application, as before, and
+  `create_github_auth` now warns about it.
+- Calls to a token introspection endpoint and to GitHub end after 5 seconds and use
+  their own connections. An identity service that stopped answering used to hold every
+  connection of the process, so that no user got in even after it recovered, and a
+  tool's own web requests waited too.
+- When an identity service cannot be reached, is rate-limited or answers with an error,
+  or refuses the server's own credentials (which is now logged),
+  the client is told `503` with `Retry-After`, not `401 invalid_token` (which makes a
+  client discard a good token) or an empty `500`. This includes signing keys that cannot
+  be downloaded; after a failed download the next is tried after 5 seconds, not after
+  `refresh_interval_seconds`.
+
+### Added
+
+- `OAuthConfig(require_subject = true)` refuses a token that names no subject (no
+  `sub` claim; for introspection, neither `sub` nor `username`) with `invalid_token`.
+  The default stays `false`: such a token is accepted under the subject `"unknown"`,
+  as before, and the server now logs one warning when it first accepts one. Every
+  such token shares that subject, so their callers are one owner for tasks. The
+  five-field positional form of `OAuthConfig` still builds.
+- `start!` warns about tools that declare `required_scopes` on an HTTP transport that
+  checks no token, and says what happens to calls to them: with no `auth` the scopes
+  are not checked and the tools run for every caller; with `disable_auth()` every
+  caller is anonymous and holds no scopes, so the tools are refused. Both behaviors
+  are unchanged and are the ones the authentication guide describes.
+
+### Changed
+
+- HTTP.jl 1.10 or later is required (1.5.5 before), for connections kept apart from those of
+  other web requests.
+
+### Fixed
+
+- **Several legacy clients on one HTTP server** shared one session: the second to
+  `initialize` changed the first one's protocol version (its task methods disappeared)
+  and log level, and update notifications went to whichever client read them first. Each
+  client now has its own session, version, subscriptions, log level and `GET` stream. A
+  client that never sends its session id is still served. With several clients, a log
+  record that belongs to no request goes to the server's log and not to one of them.
+  Records a tool writes from a Julia task it started travel on the reply of its request;
+  after that reply they go to the server's log. A client that closes only the sending
+  half of its `GET` connection is taken to have left.
+- A session id the server does not know is answered `404`, as the specification requires,
+  so that a client starts a new session after a server restart. It was `401`, or
+  accepted when nobody had initialized yet.
+- A `GET` stream whose client had disconnected was not noticed, and went on taking messages
+  meant for clients still connected. It now ends at once, and an idle stream is written
+  to every `sse_keepalive_secs`, as `POST` streams are.
+- Over HTTP, `subscriptions/listen` was refused when another client's stream used the same
+  request id.
+- The result of a task that ran longer than its `ttl` (five minutes by default) was lost as
+  soon as there was one. The `ttl` granted now counts from when the task finishes, and a
+  task that waits for its client gets the full time for the answer. A task that was
+  cancelled, or that failed because its client did not answer, is kept for the same time. The `ttl` a task
+  reports counts from its creation, so it grows by the time the task ran.
+- A tool ran although the call left out a required argument. Such a call is now answered
+  with an error result that names the argument (`isError: true`), for `parameters` declared
+  `required` and for the top-level `required` list of an `input_schema`.
+- On stdio, anything a tool, a library or a subprocess printed landed between protocol
+  messages. It goes to standard error while the server runs.
+- Text that is not valid UTF-8 (from a Latin-1 file, say) was sent as raw bytes, which a
+  strict client cannot read. The invalid bytes are replaced by U+FFFD.
+- The documented "delete with confirmation" example went ahead when the user declined.
+- A background task of a 2025-11-25 session (`tools/call` with `task`) pushed its
+  status notification, its progress notifications and the log records of its handler
+  onto the standalone HTTP `GET` stream. Every connected client may read that stream
+  and each message goes to one reader, so another client, signed in as another user
+  or not signed in on a server without auth, could receive the task's id, a failed
+  tool's error text and the progress messages, and the task's owner could miss them.
+  Over HTTP a background task now pushes nothing; its owner reads its state with
+  `tasks/get` and `tasks/result`, which check the owner. On stdio nothing changes.
+  The specification makes these notifications optional. A client that waited for a
+  status notification over HTTP without polling has to poll.
+- `send_progress` called from a Julia task that the tool's handler had started put its
+  message on the standalone HTTP `GET` stream, in both protocol eras: the caller never
+  received it, and another connected client could. The message now travels on the reply
+  stream of the request the context belongs to. Once that request has been answered,
+  or when its client is gone, the message is dropped and `send_progress` returns `false`.
+  At most 1000 messages wait on a reply stream; past that the oldest gives way to the
+  newest, so the last one is kept. On stdio nothing changes.
+- A task of a 2025-11-25 session belonged to the subject of the caller's token alone.
+  Two identity providers can issue the same subject, and on a server that accepts
+  tokens of more than one issuer a caller with the same subject from another issuer
+  could read, fetch, list and cancel the task. Tasks now belong to issuer and subject
+  together, as tasks of the 2026-07-28 extension already did, and a request for a task
+  must hold the scopes its tool requires, as there.
+- The description of `disable_auth` said that all requests are allowed. A tool that
+  declares `required_scopes` is refused under it, as the authentication guide says.
+
 ## [0.7.1] - 2026-12-15
 
 ### Added
