@@ -57,7 +57,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        http: ['1', '=2.13.5']
+        http: ['1', '2.13.5']
     steps:
       - uses: actions/checkout@v7
       - uses: julia-actions/setup-julia@v3
