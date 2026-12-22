@@ -27,7 +27,7 @@ with the subscription id the spec requires on every stream message.
 function subscription_notification(method::String, params::AbstractDict, sub_id)::String
     p = Dict{String,Any}(String(k) => v for (k, v) in params)
     p["_meta"] = Dict{String,Any}(META_SUBSCRIPTION_ID => sub_id)
-    JSON3.write(Dict{String,Any}(
+    wire_json(Dict{String,Any}(
         "jsonrpc" => "2.0",
         "method" => method,
         "params" => p
@@ -108,7 +108,7 @@ function handle_subscriptions_listen(ctx::RequestContext,
 
     # Honor only what this server can actually deliver: list-changed types require
     # the corresponding capability, resource subscriptions require resources.subscribe
-    caps = ctx.server.config.capabilities
+    caps = server_capabilities(ctx.server)
     tool_lc = any(c -> c isa ToolCapability && c.list_changed, caps)
     prompt_lc = any(c -> c isa PromptCapability && c.list_changed, caps)
     res_lc = any(c -> c isa ResourceCapability && c.list_changed, caps)
@@ -189,8 +189,11 @@ function handle_subscriptions_listen(ctx::RequestContext,
         # next broadcast, which on a quiet server never comes.
         filter!(s -> route_alive(s.transport, s.route), registry.subs)
         length(registry.subs) >= MAX_SUBSCRIPTIONS && return :capacity
-        any(s -> s.id == sub_id, registry.subs) && return :duplicate
         route = capture_response_route(transport)
+        # Ids are unique per client. Without a route (stdio) there is one client, and
+        # the id is all that tells its streams apart; over HTTP each stream has its own
+        # response, and two clients may well choose the same id
+        route === nothing && any(s -> s.id == sub_id, registry.subs) && return :duplicate
         deliver_notification(transport, route, ack) || return :unreachable
         # Sequence threshold: only task events stamped AFTER this point are
         # delivered to the new stream — its post-registration initial snapshot
@@ -327,6 +330,7 @@ authenticated — client).
 - `transport`: The transport snapshot (`Transport` or `nothing`)
 - `method::String`: The notification method
 - `params::AbstractDict`: The notification's params
+- `session`: The transport's session to send it to (see [`legacy_sessions`](@ref))
 
 # Returns
 - `Bool`: `true` when the transport handoff was attempted without error — NOT
@@ -335,11 +339,12 @@ authenticated — client).
   there is no handshaken legacy session, no transport, or the send threw
 """
 function legacy_session_notification(state::ServerState, transport, method::String;
-                                     params::AbstractDict = LittleDict{String,Any}())::Bool
+                                     params::AbstractDict = LittleDict{String,Any}(),
+                                     session = nothing)::Bool
     state.initialized || return false
     state.protocol_version === nothing && return false
     transport === nothing && return false
-    payload = JSON3.write(Dict{String,Any}(
+    payload = wire_json(Dict{String,Any}(
         "jsonrpc" => "2.0",
         "method" => method,
         "params" => Dict{String,Any}(String(k) => v for (k, v) in params),
@@ -349,7 +354,7 @@ function legacy_session_notification(state::ServerState, transport, method::Stri
     saved_route = get(tls, :mcp_notification_route, nothing)
     saved_route === nothing || task_local_storage(:mcp_notification_route, nothing)
     try
-        send_notification(transport, payload)
+        send_session_notification(transport, session, payload)
         return true
     catch e
         @debug "Failed to deliver legacy notification" method=method error=e
@@ -386,9 +391,10 @@ function list_changed_declared(server::Server, kind::Symbol)::Bool
     T = LIST_CHANGED_CAPABILITY[kind]
     # findlast, not findfirst: capability serialization overwrites duplicates, so
     # the LAST entry of a type is what initialize advertised — gate on that one
-    idx = findlast(c -> c isa T, server.config.capabilities)
+    caps = server_capabilities(server)
+    idx = findlast(c -> c isa T, caps)
     idx === nothing && return false
-    server.config.capabilities[idx].list_changed === true
+    caps[idx].list_changed === true
 end
 
 """
@@ -416,15 +422,30 @@ function notify_list_changed(server::Server, kind::Symbol)::Int
     kind in (:tools, :prompts, :resources) ||
         throw(ArgumentError("notify_list_changed: kind must be :tools, :prompts, or :resources"))
     delivered = broadcast_subscription_notification(server, "notifications/$(kind)/list_changed")
-    # One snapshot of session + transport for the whole announcement
-    state = server.legacy_state
-    if state !== nothing && list_changed_declared(server, kind) &&
-       legacy_session_notification(state, server.transport,
-                                   "notifications/$(kind)/list_changed")
-        delivered += 1
+    # One snapshot of sessions + transport for the whole announcement
+    transport = server.transport
+    if list_changed_declared(server, kind)
+        for (state, session) in legacy_session_targets(server, transport)
+            legacy_session_notification(state, transport, "notifications/$(kind)/list_changed";
+                                        session = session) && (delivered += 1)
+        end
     end
     delivered
 end
+
+"""
+    legacy_session_targets(server::Server, transport) -> Vector
+
+The running server's legacy sessions on `transport`: pairs of state and session, empty
+when no loop runs.
+"""
+function legacy_session_targets(server::Server, transport)
+    state = server.legacy_state
+    state === nothing ? Any[] : legacy_sessions(transport, state)
+end
+
+legacy_session_states(server::Server) =
+    ServerState[state for (state, _) in legacy_session_targets(server, server.transport)]
 
 """
     notify_resource_updated(server::Server, uri::AbstractString) -> Int
@@ -458,12 +479,12 @@ function notify_resource_updated(server::Server, uri::AbstractString)::Int
     # split them), and the wire_subscriptions field read is itself a snapshot:
     # the subscribe handlers replace the Set rather than mutating it, so an
     # off-loop caller never observes a half-updated set
-    state = server.legacy_state
     transport = server.transport
-    if state !== nothing && u in state.wire_subscriptions &&
-       legacy_session_notification(state, transport, "notifications/resources/updated";
-                                   params = LittleDict{String,Any}("uri" => u))
-        delivered += 1
+    for (state, session) in legacy_session_targets(server, transport)
+        u in state.wire_subscriptions || continue
+        legacy_session_notification(state, transport, "notifications/resources/updated";
+                                    params = LittleDict{String,Any}("uri" => u),
+                                    session = session) && (delivered += 1)
     end
     # In-process observers registered with subscribe!: snapshot under the lock,
     # invoke after releasing it — a callback may itself subscribe!/unsubscribe!
@@ -537,7 +558,7 @@ function close_subscriptions!(server::Server)::Nothing
     registry = server.listen_subscriptions
     lock(registry.lock) do
         for s in registry.subs
-            payload = JSON3.write(Dict{String,Any}(
+            payload = wire_json(Dict{String,Any}(
                 "jsonrpc" => "2.0",
                 "id" => s.id,
                 "result" => Dict{String,Any}(

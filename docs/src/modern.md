@@ -68,14 +68,57 @@ tool = MCPTool(
     end)
 ```
 
-Build requests with [`elicit_request`](@ref), [`sampling_request`](@ref), or
-[`roots_request`](@ref); read the retry's responses with
-[`input_responses`](@ref) and carried-over handler state with
+Build requests with [`elicit_request`](@ref), [`elicit_url_request`](@ref),
+[`sampling_request`](@ref), or [`roots_request`](@ref); read the retry's responses
+with [`input_responses`](@ref) and carried-over handler state with
 [`input_state`](@ref). A request whose input requests need capabilities the
 client did not declare is rejected with `-32021` naming them. The
 `requestState` token is HMAC-bound to the principal, a TTL, and a canonical
 digest of the original params — pass `mrtr_state_key` to `mcp_server` when
 running shared-key replicas.
+
+Prompts can ask for input the same way: give an `MCPPrompt` a `handler` and return
+`InputRequired` from it (see [MCP Prompts](prompts.md)).
+
+### Sending the user to a URL
+
+A form elicitation passes the answer through the client, so it must not ask for
+secrets. For a credential, a payment, or authorizing a third-party service, send
+the user to a page of your own with [`elicit_url_request`](@ref). The client
+shows the URL, asks for consent, and opens it in the browser:
+
+```julia
+tool = MCPTool(
+    name = "connect_calendar",
+    description = "Connect the user's calendar",
+    parameters = ToolParameter[],
+    handler = (args, ctx) -> begin
+        calendar_connected(ctx.authenticated_user) && return TextContent(text = "Connected.")
+        ask = elicit_url_request("Sign in to connect your calendar",
+                                 "https://mcp.example.com/connect/calendar")
+        client_supports(ctx, ask) || return TextContent(
+            text = "Open https://mcp.example.com/connect/calendar to connect your calendar.")
+        resp = get(input_responses(ctx), "connect", nothing)
+        resp === nothing && return InputRequired(Dict("connect" => ask))
+        resp["action"] == "accept" || return TextContent(text = "Calendar not connected.")
+        TextContent(text = "Not connected yet. Finish signing in, then try again.")
+    end)
+```
+
+`calendar_connected` stands for your own check of what the page recorded. The
+client's response carries only an `action` (`accept`, `decline` or `cancel`), and
+`accept` means the user agreed to open the page, not that they finished there.
+So the handler decides from its own state, not from the response.
+
+Not every client offers URL mode. [`client_supports`](@ref) tells a handler
+whether this request's client declared what an input request needs; returning a
+request the client did not declare is refused with `-32021`.
+
+The server's side of the security rules: the URL carries no credentials or
+personal data and is not pre-authenticated; the page verifies who opened it
+before accepting anything (compare the signed-in user against
+`ctx.authenticated_user`); tokens the page obtains stay on the server and are
+never returned to the client. Use HTTPS outside development.
 
 ## The tasks extension (`io.modelcontextprotocol/tasks`)
 
@@ -85,7 +128,9 @@ in its per-request capabilities, and the handler decides —
 [`task_detach`](@ref) hands the running call off to a background task and
 immediately answers with a flat `CreateTaskResult`; the handler's eventual
 return value (or thrown error) becomes the task's terminal state, observable
-via `tasks/get` (results inlined; there is no `tasks/result`):
+via `tasks/get` (results inlined; there is no `tasks/result`) for the task's `ttl_ms`
+after it finishes (`task_detach(ctx; ttl_ms = ...)`: five minutes unless given, at most an
+hour), however long it ran:
 
 ```julia
 slow = MCPTool(
@@ -128,12 +173,17 @@ confirm = MCPTool(
     handler = (args, ctx) -> begin
         task_detach(ctx)
         resp = task_await_input(ctx, elicit_request("Really delete $(args["filename"])?"))
-        TextContent(text = "done")
+        # The user may decline or dismiss the question
+        get(resp, "action", "") == "accept" || return TextContent(text = "not deleted")
+        # ... delete the file ...
+        TextContent(text = "deleted")
     end)
 ```
 
-Request params are frozen at registration (plain JSON data only), a task
-whose ttl elapses while parked is failed and its waiters unwound, and
+Request params are frozen at registration (plain JSON data is copied; this package's
+content types are put in their wire form; any other value JSON3 can write is taken
+as the JSON text it is written as at that moment), a task
+whose client does not answer within that time is failed and its waiters unwound, and
 cancellation unwinds the handler with [`TaskCancelledException`](@ref)
 (distinguish expiry from a client cancel via `task_cancelled(ctx)`).
 Returning `InputRequired` *before* detaching runs the normal MRTR round, so a
@@ -192,6 +242,8 @@ chains.
 `logging/setLevel` does not exist in the modern era. A request opts into
 `notifications/message` delivery by setting
 `io.modelcontextprotocol/logLevel` in its `_meta`; records at or above that
-level are delivered on that request's own response stream only — including
-`debug` records below the operator's installed level — and requests without
-the opt-in receive none.
+level are delivered on that request's own response stream only, and requests
+without the opt-in receive none. `debug` records below the operator's installed
+level are included when they come from the server author's own code or are this
+package's request log; those of the libraries the server loads stay in the
+server's log.

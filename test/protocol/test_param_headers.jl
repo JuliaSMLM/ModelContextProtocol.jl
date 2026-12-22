@@ -658,11 +658,12 @@ _ph_b64(s) = Base64.base64encode(s)
         @test h["level"] == "0"
         @test length(h) == 2
 
-        # Duplicates flag :invalid (unsafe control bytes are additionally flagged
+        # Duplicates flag :invalid, or are joined (HTTP.jl 2), which is the one
+        # value they stand for (unsafe control bytes are additionally flagged
         # in collect_param_headers as defense-in-depth, but HTTP.jl already
         # refuses to construct such headers, so that path cannot be fabricated)
         hd = ModelContextProtocol.collect_param_headers(mk(
             ["Mcp-Param-X" => "a", "mcp-param-x" => "b"]))
-        @test hd["x"] === :invalid
+        @test hd["x"] in (:invalid, "a,b")
     end
 end

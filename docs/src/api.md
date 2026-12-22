@@ -43,6 +43,12 @@ PromptArgument
 PromptMessage
 ```
 
+### Skills
+
+```@docs
+MCPSkill
+```
+
 ## Content Types
 
 ### Abstract Types
@@ -81,7 +87,8 @@ CallToolResult
 Transport
 StdioTransport
 HttpTransport
-connect
+connect(::Transport)
+connect(::HttpTransport)
 ```
 
 ## Server Type
@@ -111,10 +118,12 @@ task_cancelled
 ```@docs
 InputRequired
 elicit_request
+elicit_url_request
 sampling_request
 roots_request
 input_responses
 input_state
+client_supports
 ```
 
 ## Tasks Extension

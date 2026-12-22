@@ -3,7 +3,93 @@
 
 using Base64
 using Dates: datetime2unix
+using HTTP
 import JWTs
+
+# A call to an identity service gives up after this many seconds without an answer
+const IDENTITY_CALL_SECONDS = 5
+
+# These calls have their own connections. A service that accepts a call and never
+# answers holds its connection until the limit above, and in the process-wide pool it
+# would hold up every other web request, a tool's own included.
+const IDENTITY_CALLS = 64
+@static if HTTP_V2
+    const IDENTITY_CLIENT = Ref{Union{Nothing,HTTP.Client}}(nothing)
+    const IDENTITY_CLIENT_LOCK = ReentrantLock()
+    # Made at the first call: an open client cannot be part of a precompiled package
+    identity_client() = lock(IDENTITY_CLIENT_LOCK) do
+        IDENTITY_CLIENT[] === nothing && (IDENTITY_CLIENT[] = HTTP.Client())
+        IDENTITY_CLIENT[]::HTTP.Client
+    end
+    identity_options() = (; client = identity_client(), connect_timeout = IDENTITY_CALL_SECONDS,
+        response_header_timeout = IDENTITY_CALL_SECONDS, read_idle_timeout = IDENTITY_CALL_SECONDS,
+        request_timeout = 3 * IDENTITY_CALL_SECONDS)
+else
+    const IDENTITY_POOL = HTTP.Pool(IDENTITY_CALLS)
+    identity_options() = (; connect_timeout = IDENTITY_CALL_SECONDS,
+        readtimeout = IDENTITY_CALL_SECONDS, pool = IDENTITY_POOL)
+end
+
+# Calls under way. One more than the pool holds would wait for a connection with no time
+# limit, so it is answered at once: the service is overloaded or not answering
+const IDENTITY_CALLS_ACTIVE = Threads.Atomic{Int}(0)
+
+# When the last warning about an identity service was written: during an outage every
+# request fails, and one line in this many seconds says so
+const IDENTITY_WARNING_SECONDS = 30
+const IDENTITY_WARNED_AT = Threads.Atomic{Float64}(0.0)
+
+function identity_warning_due()::Bool
+    last = IDENTITY_WARNED_AT[]
+    t = time()
+    t - last >= IDENTITY_WARNING_SECONDS &&
+        Threads.atomic_cas!(IDENTITY_WARNED_AT, last, t) === last
+end
+
+"""
+    identity_request(method::String, url::String, headers, body="") -> Union{HTTP.Response,Nothing}
+
+Call an identity service (token introspection, GitHub) on behalf of an incoming request,
+within a time limit.
+
+# Arguments
+- `method::String`: The HTTP method
+- `url::String`: The address
+- `headers`: The request headers
+- `body`: The request body
+
+# Returns
+- `Union{HTTP.Response,Nothing}`: The answer, whatever its status; or `nothing` when the
+  service could not be asked (no connection, no answer in time, a 5xx or 429 answer), so
+  that nothing is known about the token. The reason goes to the server's log, without
+  the token or the credentials the call carried
+"""
+function identity_request(method::String, url::String, headers, body = "")::Union{HTTP.Response,Nothing}
+    if Threads.atomic_add!(IDENTITY_CALLS_ACTIVE, 1) >= IDENTITY_CALLS
+        Threads.atomic_sub!(IDENTITY_CALLS_ACTIVE, 1)
+        identity_warning_due() &&
+            @warn "Too many calls to identity services are waiting for an answer; requests cannot be authenticated" url
+        return nothing
+    end
+    response = try
+        HTTP.request(method, url, headers, body; status_exception = false, retry = false,
+                     identity_options()...)
+    catch e
+        e isa InterruptException && rethrow()
+        # Only the type: the exception holds the request, and with it the token
+        identity_warning_due() &&
+            @warn "An identity service could not be reached; requests cannot be authenticated" url reason=nameof(typeof(e))
+        return nothing
+    finally
+        Threads.atomic_sub!(IDENTITY_CALLS_ACTIVE, 1)
+    end
+    if response.status == 429 || response.status >= 500
+        identity_warning_due() &&
+            @warn "An identity service answered with an error; requests cannot be authenticated" url status=response.status
+        return nothing
+    end
+    response
+end
 
 """
     SimpleTokenValidator(; tokens::Dict{String,AuthenticatedUser})
@@ -110,10 +196,100 @@ function decode_jwt_payload(token::String)
         payload_b64 = replace(payload_b64, "-" => "+", "_" => "/")
 
         payload_json = String(base64decode(payload_b64))
-        return JSON3.read(payload_json, Dict{String,Any})
+        return read_json(payload_json, Dict{String,Any})
     catch
         return nothing
     end
+end
+
+"""
+    claim_scopes(claims::AbstractDict) -> Vector{String}
+
+Read the scopes a token carries from its `scope` claim, or from `scp` when it has no `scope`.
+
+Issuers write the claim two ways: one string of names separated by spaces (RFC 8693
+`scope`, and `scp` from Microsoft Entra) or an array of names (`scp` from Okta and
+others). Both are read. A claim of any other shape grants no scope, and so does
+an array that holds anything but strings.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+
+# Returns
+- `Vector{String}`: The scope names, empty when the token carries none
+"""
+function claim_scopes(claims::AbstractDict)::Vector{String}
+    key = haskey(claims, "scope") ? "scope" : haskey(claims, "scp") ? "scp" : nothing
+    key === nothing && return String[]
+    value = claims[key]
+    value isa AbstractString && return String[String(s) for s in split(value)]
+    value isa AbstractVector && all(s -> s isa AbstractString, value) &&
+        return String[String(s) for s in value]
+    return String[]
+end
+
+"""
+    claim_text(claims::AbstractDict, key::String) -> Union{String,Nothing}
+
+Read a claim that is a string.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+- `key::String`: The claim's name
+
+# Returns
+- `Union{String,Nothing}`: The claim, or `nothing` when it is absent, null or not a string
+"""
+function claim_text(claims::AbstractDict, key::String)::Union{String,Nothing}
+    value = get(claims, key, nothing)
+    value isa AbstractString ? String(value) : nothing
+end
+
+# Set once a token without a subject has been accepted, so the warning is written once
+const NO_SUBJECT_WARNED = Threads.Atomic{Bool}(false)
+
+"""
+    token_subject(subject::Union{String,Nothing}, config::OAuthConfig) -> Union{String,Nothing}
+
+Decide the subject of a validated token. A token that names one keeps it. One that
+names none (absent or empty) is refused when `config.require_subject` is set, and is
+otherwise given the subject `"unknown"`, with one warning per process: every such
+token then shares that subject, so their callers are one owner for tasks.
+
+# Arguments
+- `subject::Union{String,Nothing}`: The subject the token or introspection response names, or `nothing`
+- `config::OAuthConfig`: The validation settings
+
+# Returns
+- `Union{String,Nothing}`: The subject to use, or `nothing` when the token is refused
+"""
+function token_subject(subject::Union{String,Nothing}, config::OAuthConfig)::Union{String,Nothing}
+    (subject === nothing || isempty(subject)) || return subject
+    config.require_subject && return nothing
+    if !Threads.atomic_xchg!(NO_SUBJECT_WARNED, true)
+        @warn "Accepted a token that names no subject. Every such token gets the subject \"unknown\", so their callers share one identity for tasks. Set OAuthConfig(require_subject = true) to refuse these tokens."
+    end
+    "unknown"
+end
+
+"""
+    malformed_text_claim(claims::AbstractDict, keys) -> Union{String,Nothing}
+
+Find a claim that should be a string and is something else.
+
+# Arguments
+- `claims::AbstractDict`: The token's claims, or an introspection response
+- `keys`: The names of the claims to check
+
+# Returns
+- `Union{String,Nothing}`: The name of the first claim that is present, not null and not a string, or `nothing`
+"""
+function malformed_text_claim(claims::AbstractDict, keys)::Union{String,Nothing}
+    for key in keys
+        value = get(claims, key, nothing)
+        (value === nothing || value isa AbstractString) || return key
+    end
+    nothing
 end
 
 """
@@ -170,15 +346,7 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
 
     # Check required scopes
     if !isempty(config.required_scopes)
-        token_scopes = if haskey(claims, "scope")
-            scope = claims["scope"]
-            scope isa String ? split(scope) : String[]
-        elseif haskey(claims, "scp")
-            scp = claims["scp"]
-            scp isa Vector ? String.(scp) : String[]
-        else
-            String[]
-        end
+        token_scopes = claim_scopes(claims)
 
         for required in config.required_scopes
             if !(required in token_scopes)
@@ -187,19 +355,24 @@ function validate_jwt_claims(claims::Dict{String,Any}, config::OAuthConfig, cloc
         end
     end
 
+    # A claim that names the user must be a string. One of another type is the
+    # token's fault and is refused; it used to make this function throw.
+    malformed = malformed_text_claim(claims, ("sub", "iss", "preferred_username", "name"))
+    malformed === nothing || return AuthResult("Token has malformed $malformed", :invalid_token)
+
+    subject = token_subject(claim_text(claims, "sub"), config)
+    subject === nothing && return AuthResult("Token has no subject", :invalid_token)
+
     # Build authenticated user
+    login = claim_text(claims, "preferred_username")
+    display_name = claim_text(claims, "name")
     user = AuthenticatedUser(
-        subject = get(claims, "sub", "unknown"),
-        provider = get(claims, "iss", "unknown"),
-        username = get(claims, "preferred_username", get(claims, "name", nothing)),
-        scopes = if haskey(claims, "scope")
-            String.(split(claims["scope"]))
-        elseif haskey(claims, "scp")
-            String.(claims["scp"])
-        else
-            String[]
-        end,
-        claims = claims
+        subject = subject,
+        provider = something(claim_text(claims, "iss"), "unknown"),
+        username = something(login, display_name, Some(nothing)),
+        scopes = claim_scopes(claims),
+        claims = claims,
+        username_is_display_name = login === nothing && display_name !== nothing
     )
 
     return AuthResult(user)
@@ -218,7 +391,7 @@ function decode_jwt_header(token::String)
         header_b64 = parts[1]
         padding = mod(4 - mod(length(header_b64), 4), 4)
         header_b64 = replace(header_b64 * repeat("=", padding), "-" => "+", "_" => "/")
-        return JSON3.read(String(base64decode(header_b64)), Dict{String,Any})
+        return read_json(String(base64decode(header_b64)), Dict{String,Any})
     catch
         return nothing
     end
@@ -296,7 +469,12 @@ mutable struct JWKSValidator <: TokenValidator
     refresh_interval_seconds::Float64
     last_refresh_attempt::Float64  # time() of the last fetch attempt; -Inf = never
     lock::ReentrantLock
+    keys_current::Bool  # whether the last fetch succeeded, so that a key it lacks is unknown
+    fetching::Union{Nothing,Base.Event}  # set at the end of the fetch under way, if one is
 end
+
+# After a failed key download, seconds before the next: the identity service may be back
+const JWKS_RETRY_SECONDS = 5
 
 function JWKSValidator(keyset::JWTs.JWKSet;
                        allowed_algs::Vector{String}=["RS256", "RS384", "RS512"],
@@ -311,7 +489,7 @@ function JWKSValidator(keyset::JWTs.JWKSet;
     end
     # A negative interval is a configuration error; clamp to 0 (no throttle).
     JWKSValidator(keyset, allowed_algs, clock_skew_seconds,
-                  max(0.0, Float64(refresh_interval_seconds)), -Inf, ReentrantLock())
+                  max(0.0, Float64(refresh_interval_seconds)), -Inf, ReentrantLock(), !isempty(keyset.keys), nothing)
 end
 
 JWKSValidator(jwks_uri::String; kwargs...) = JWKSValidator(JWTs.JWKSet(jwks_uri); kwargs...)
@@ -342,7 +520,7 @@ function fetch_jwks_keys(url::String)
             captured === nothing && return nothing
             captured
         end
-        parsed = JSON3.read(body)
+        parsed = read_json(body)
         haskey(parsed, "keys") || return nothing
         # Keep signature keys only: real-world JWKS documents (e.g. Keycloak) also
         # publish encryption keys (use="enc", alg=RSA-OAEP) that can never verify a
@@ -373,7 +551,7 @@ function fetch_jwks_http_body(url::String)
     # would arrive compressed and fail JSON parsing. Ask for the bytes uncompressed.
     body = nothing
     HTTP.open("GET", url, ["Accept-Encoding" => "identity", "Accept" => "application/json"];
-              connect_timeout=10, readtimeout=10, retry=false) do io
+              retry=false, decompress=false, identity_options()...) do io
         r = HTTP.startread(io)
         r.status == 200 || return
         buf = IOBuffer()
@@ -391,27 +569,63 @@ function fetch_jwks_http_body(url::String)
 end
 
 """
-    lookup_jwks_key!(validator::JWKSValidator, kid::String) -> Union{JWTs.JWK,Nothing}
+    lookup_jwks_key!(validator::JWKSValidator, kid::String) -> Union{JWTs.JWK,Nothing,Missing}
 
 Look up a verification key by `kid`, re-fetching the JWKS on a miss (key rotation)
 subject to the refresh rate limit. The network fetch happens outside the validator
 lock; the key-set swap and re-lookup happen under it.
+
+Returns `nothing` when the published key set does not hold the key, and `missing` when
+that is not known because the last download failed. A failed download is tried again
+after `JWKS_RETRY_SECONDS`, not after the refresh interval. A request that comes while a
+download is under way waits for it.
 """
 function lookup_jwks_key!(validator::JWKSValidator, kid::String)
     needs_refresh = lock(validator.lock) do
         key = get(validator.keyset.keys, kid, nothing)
         key !== nothing && return key
         isempty(validator.keyset.url) && return nothing
-        if time() - validator.last_refresh_attempt >= validator.refresh_interval_seconds
+        validator.fetching === nothing || return validator.fetching
+        wait_seconds = validator.keys_current ? validator.refresh_interval_seconds :
+            min(JWKS_RETRY_SECONDS, validator.refresh_interval_seconds)
+        if time() - validator.last_refresh_attempt >= wait_seconds
             validator.last_refresh_attempt = time()
+            validator.fetching = Base.Event()
             return :refresh
         end
-        nothing
+        validator.keys_current ? nothing : missing
+    end
+    known() = get(validator.keyset.keys, kid, validator.keys_current ? nothing : missing)
+    if needs_refresh isa Base.Event
+        wait(needs_refresh)
+        return lock(known, validator.lock)
     end
     needs_refresh === :refresh || return needs_refresh
 
-    fresh = fetch_jwks_keys(validator.keyset.url)
-    rebuilt = if fresh === nothing
+    rebuilt = nothing
+    try
+        rebuilt = download_jwks(validator.keyset.url)
+    finally
+        lock(validator.lock) do
+            rebuilt !== nothing && (validator.keyset.keys = rebuilt)
+            validator.keys_current = rebuilt !== nothing
+            notify(validator.fetching)
+            validator.fetching = nothing
+        end
+    end
+    rebuilt === nothing && identity_warning_due() &&
+        @warn "The signing keys could not be downloaded; requests signed with a new key cannot be authenticated" url=validator.keyset.url
+    lock(known, validator.lock)
+end
+
+"""
+    download_jwks(url::String) -> Union{Dict{String,JWTs.JWK},Nothing}
+
+Download a key set and build its verification keys; `nothing` when either fails.
+"""
+function download_jwks(url::String)
+    fresh = fetch_jwks_keys(url)
+    if fresh === nothing
         nothing
     else
         # JWTs.refresh! can throw on a malformed JWK entry (it reads kid/kty before its
@@ -425,10 +639,6 @@ function lookup_jwks_key!(validator::JWKSValidator, kid::String)
             @debug "JWKS key build failed; retaining cached keys" error=e
             nothing
         end
-    end
-    lock(validator.lock) do
-        rebuilt !== nothing && (validator.keyset.keys = rebuilt)
-        get(validator.keyset.keys, kid, nothing)
     end
 end
 
@@ -448,6 +658,7 @@ function validate_token(validator::JWKSValidator, token::AbstractString, config:
     end
 
     key = lookup_jwks_key!(validator, String(kid))
+    ismissing(key) && return AuthResult("The signing keys could not be read", :unavailable)
     key === nothing && return AuthResult("Unknown signing key", :invalid_token)
 
     # Cryptographic signature verification. JWTs also cross-checks the token's alg
@@ -495,90 +706,89 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
         return AuthResult("Introspection endpoint not configured", :configuration_error)
     end
 
-    try
-        # Build introspection request
-        headers = ["Content-Type" => "application/x-www-form-urlencoded"]
+    # Build introspection request
+    headers = ["Content-Type" => "application/x-www-form-urlencoded"]
 
-        # Add client credentials if configured
-        if !isnothing(validator.client_id) && !isnothing(validator.client_secret)
-            auth = base64encode("$(validator.client_id):$(validator.client_secret)")
-            push!(headers, "Authorization" => "Basic $auth")
-        end
+    # Add client credentials if configured
+    if !isnothing(validator.client_id) && !isnothing(validator.client_secret)
+        auth = base64encode("$(validator.client_id):$(validator.client_secret)")
+        push!(headers, "Authorization" => "Basic $auth")
+    end
 
-        body = "token=$(HTTP.URIs.escapeuri(String(token)))"
+    body = "token=$(HTTP.URIs.escapeuri(String(token)))"
 
-        response = HTTP.post(
-            config.introspection_endpoint,
-            headers,
-            body
-        )
+    response = identity_request("POST", config.introspection_endpoint, headers, body)
+    response === nothing && return AuthResult("The introspection endpoint could not be reached", :unavailable)
 
-        if response.status != 200
-            return AuthResult("Introspection request failed", :introspection_error)
-        end
+    if response.status != 200
+        identity_warning_due() &&
+            @warn "The introspection endpoint refused the call (401: this server's client_id or client_secret is wrong); requests cannot be authenticated" url=config.introspection_endpoint status=response.status
+        return AuthResult("Introspection request failed: HTTP $(response.status)", :introspection_error)
+    end
 
-        result = JSON3.read(String(response.body), Dict{String,Any})
+    result = try
+        read_json(String(response.body), Dict{String,Any})
+    catch
+        return AuthResult("The introspection response is not a JSON object", :introspection_error)
+    end
 
-        # Check if token is active
-        if !get(result, "active", false)
-            return AuthResult("Token is not active", :invalid_token)
-        end
+    # Check if token is active
+    # Only the JSON value `true` is active (RFC 7662); any other value is not
+    if get(result, "active", false) !== true
+        return AuthResult("Token is not active", :invalid_token)
+    end
 
-        # Audience / issuer binding: a token that is active at the AS but was minted
-        # for a different resource must not be accepted here. Enforce when the
-        # introspection response carries the claim (RFC 7662 responses vary).
-        # When an issuer/audience is configured the introspection response MUST carry a
-        # matching claim — fail closed if absent, so a token minted for another resource
-        # (active at a shared AS) cannot be replayed here.
-        if !isempty(config.issuer)
-            iss = get(result, "iss", nothing)
-            if iss === nothing || iss != config.issuer
-                return AuthResult("Invalid issuer", :invalid_issuer)
-            end
-        end
-        if !isempty(config.audience)
-            aud = get(result, "aud", nothing)
-            ok = aud isa AbstractString ? aud == config.audience :
-                 aud isa AbstractVector ? config.audience in aud : false
-            ok || return AuthResult("Invalid audience", :invalid_audience)
-        end
-        if haskey(result, "exp") && result["exp"] isa Number
-            if round(Int, datetime2unix(now(UTC))) > result["exp"]
-                return AuthResult("Token expired", :expired)
-            end
-        end
-
-        # Build user from introspection response
-        user = AuthenticatedUser(
-            subject = get(result, "sub", get(result, "username", "unknown")),
-            provider = get(result, "iss", config.issuer),
-            username = get(result, "username", nothing),
-            scopes = if haskey(result, "scope")
-                String.(split(result["scope"]))
-            else
-                String[]
-            end,
-            claims = result
-        )
-
-        # Check required scopes
-        if !isempty(config.required_scopes)
-            for required in config.required_scopes
-                if !(required in user.scopes)
-                    return AuthResult("Missing required scope: $required", :insufficient_scope)
-                end
-            end
-        end
-
-        return AuthResult(user)
-
-    catch e
-        if e isa HTTP.StatusError
-            return AuthResult("Introspection request failed: HTTP $(e.status)", :introspection_error)
-        elseif HTTP.isrecoverable(e)
-            return AuthResult("Introspection request failed: $(e)", :introspection_error)
-        else
-            rethrow(e)
+    # Audience / issuer binding: a token that is active at the AS but was minted
+    # for a different resource must not be accepted here. Enforce when the
+    # introspection response carries the claim (RFC 7662 responses vary).
+    # When an issuer/audience is configured the introspection response MUST carry a
+    # matching claim — fail closed if absent, so a token minted for another resource
+    # (active at a shared AS) cannot be replayed here.
+    if !isempty(config.issuer)
+        iss = get(result, "iss", nothing)
+        if iss === nothing || iss != config.issuer
+            return AuthResult("Invalid issuer", :invalid_issuer)
         end
     end
+    if !isempty(config.audience)
+        aud = get(result, "aud", nothing)
+        ok = aud isa AbstractString ? aud == config.audience :
+             aud isa AbstractVector ? config.audience in aud : false
+        ok || return AuthResult("Invalid audience", :invalid_audience)
+    end
+    if haskey(result, "exp") && result["exp"] isa Number
+        if round(Int, datetime2unix(now(UTC))) > result["exp"]
+            return AuthResult("Token expired", :expired)
+        end
+    end
+
+    # A member that names the user must be a string; one of another type is
+    # refused. It used to make this function throw.
+    malformed = malformed_text_claim(result, ("sub", "iss", "username"))
+    malformed === nothing ||
+        return AuthResult("Introspection response has malformed $malformed", :invalid_token)
+
+    subject = token_subject(
+        something(claim_text(result, "sub"), claim_text(result, "username"), Some(nothing)), config)
+    subject === nothing && return AuthResult("Token has no subject", :invalid_token)
+
+    # Build user from introspection response
+    user = AuthenticatedUser(
+        subject = subject,
+        provider = something(claim_text(result, "iss"), config.issuer),
+        username = claim_text(result, "username"),
+        scopes = claim_scopes(result),
+        claims = result
+    )
+
+    # Check required scopes
+    if !isempty(config.required_scopes)
+        for required in config.required_scopes
+            if !(required in user.scopes)
+                return AuthResult("Missing required scope: $required", :insufficient_scope)
+            end
+        end
+    end
+
+    return AuthResult(user)
 end

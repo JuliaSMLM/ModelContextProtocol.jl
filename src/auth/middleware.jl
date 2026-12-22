@@ -27,6 +27,14 @@ function auth_error_response(error_code::Symbol, message::String; resource_metad
     # OAuth error. We deliberately do NOT echo the specific reason (expired vs.
     # wrong issuer vs. malformed vs. which scope) — that would be a token/policy
     # oracle. `message` is retained for the caller / server-side logging only.
+    if error_code in (:unavailable, :introspection_error, :configuration_error)
+        # The token was not judged, so it must not be called invalid: a client told
+        # `invalid_token` discards a good token and sends its user to sign in again.
+        body = JSON3.write(Dict("error" => "temporarily_unavailable",
+            "error_description" => "The server cannot check access tokens at the moment."))
+        return (503, body, Dict{String,String}("Content-Type" => "application/json",
+                                               "Retry-After" => "5"))
+    end
     is_scope = error_code === :insufficient_scope
     is_forbidden = is_scope || error_code === :forbidden
     status = is_forbidden ? 403 : 401
@@ -176,8 +184,11 @@ end
 """
     disable_auth() -> AuthMiddleware
 
-Create a disabled auth middleware (for development/testing).
-All requests will be allowed with an anonymous user.
+Create a switched-off auth middleware (for development and testing). No token is
+checked: every request is accepted as one anonymous user, who holds no scopes. A tool
+that declares `required_scopes` is therefore refused under it. A transport built with
+no `auth` at all differs: there the per-tool scope check is skipped and such a tool
+runs. `start!` warns about tools with `required_scopes` in both cases.
 """
 function disable_auth()
     return AuthMiddleware(

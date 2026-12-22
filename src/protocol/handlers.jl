@@ -33,6 +33,7 @@ Base.@kwdef mutable struct RequestContext
     client_capabilities::Any = nothing  # modern-era _meta clientCapabilities (raw parsed view); nothing on legacy requests
     params_digest::Union{Nothing,String} = nothing  # canonical params digest of a modern MRTR-method request
     detach::Union{Nothing,TaskDetachState} = nothing  # set for detachable modern tool calls (tasks extension); enables task_detach(ctx)
+    route::Any = nothing  # where this request's own notifications go (see notification_route); kept here because a task the handler starts does not inherit the loop's task-local route
 end
 
 """
@@ -56,17 +57,26 @@ accepts the `RequestContext` (its second argument) can call this during a long
 operation to report progress.
 
 Returns `false` (a no-op) when the client did not supply a `progressToken`, no
-transport is connected, or the call is a detachable modern-era task call (tasks
+transport is connected, the call is a detachable modern-era task call (tasks
 extension: `notifications/progress` is not supported on tasks, and the spawned
-handler has no request stream to route them to), so it is always safe to call.
+handler has no request stream to route them to), or the call runs as a legacy
+background task over HTTP (there the only stream left is one every connected
+client may read), so it is always safe to call.
 Send an increasing `progress`; include `total` for a determinate bar and
 `message` for a status line.
+
+It may be called from a task the handler starts. Over HTTP the message travels on the
+reply stream of the request `ctx` belongs to and on no other; once that request has
+been answered, or when its client is gone or has too many messages waiting, the
+message is dropped and the call returns `false`.
 """
 function send_progress(ctx::RequestContext, progress::Real;
                        total::Union{Real,Nothing}=nothing,
                        message::Union{String,Nothing}=nothing)::Bool
     (ctx.progress_token === nothing || ctx.server.transport === nothing ||
      ctx.detach !== nothing) && return false
+    # A legacy background task has no request to answer on: see task_pushes_allowed
+    (ctx.task !== nothing && !task_pushes_allowed(ctx.server.transport)) && return false
     params = Dict{String,Any}(
         "progressToken" => ctx.progress_token,
         "progress" => Float64(progress),
@@ -74,10 +84,13 @@ function send_progress(ctx::RequestContext, progress::Real;
     total !== nothing && (params["total"] = Float64(total))
     message !== nothing && (params["message"] = message)
     try
-        send_notification(
-            ctx.server.transport,
-            serialize_message(JSONRPCNotification(method="notifications/progress", params=params)),
-        )
+        notification = serialize_message(JSONRPCNotification(method="notifications/progress", params=params))
+        # The request's own route, not the calling task's: a task the handler started
+        # has none, and send_notification would put the message on the stream every
+        # connected client may read
+        ctx.route === nothing ||
+            return deliver_log_notification(ctx.server.transport, ctx.route, notification; drop_oldest=true)
+        send_notification(ctx.server.transport, notification)
         return true
     catch
         return false
@@ -136,6 +149,28 @@ first request.
 - The carried state, or `nothing`
 """
 input_state(ctx::RequestContext) = ctx.input_state
+
+"""
+    client_supports(ctx, request::InputRequest) -> Bool
+
+Whether the client that sent this request declared the capability an input
+request needs, so a handler can choose what to ask for: for example a URL-mode
+elicitation where the client offers it and a form (or an explanation) where it
+does not. Returning an `InputRequired` with a request the client did not declare
+is rejected with error -32021, so check first when support may vary.
+
+Always `false` on a legacy-era request, which cannot carry input requests.
+
+# Arguments
+- `ctx`: The request context passed to a ctx-aware handler
+- `request::InputRequest`: A request built with `elicit_request`,
+  `elicit_url_request`, `sampling_request` or `roots_request`
+
+# Returns
+- `Bool`: true when `request` may be sent to this client
+"""
+client_supports(ctx::RequestContext, request::InputRequest)::Bool =
+    ctx.protocol_version !== nothing && capability_satisfied(ctx.client_capabilities, request)
 
 """
     HandlerResult(; response::Union{Response,Nothing}=nothing,
@@ -255,6 +290,36 @@ function match_uri_template(template::String, uri::String)::Union{Nothing,Dict{S
     vars
 end
 
+# Marks "no optional argument" in call_author_function, so that `nothing` can be one
+struct NoOptionalArgument end
+
+"""
+    call_author_function(f, args...; optional) -> Any
+
+Call a function the server's author supplied (a tool or prompt handler, a resource
+or template provider, a completion source) in the newest world.
+
+A handler can be defined after the server loop began to run: a tool registered at
+the REPL beside a running server, or a file included later. Called from the loop's
+older world it would be a `MethodError`. With `optional` given, the function is
+called with that extra last argument when it has a method that takes it, and
+without it otherwise.
+
+# Arguments
+- `f`: The author's function
+- `args...`: The arguments every form of the function takes
+- `optional`: One more argument for the form that takes it (a request context, the variables of a URI template); leave it out for none
+
+# Returns
+- `Any`: What the function returned
+"""
+function call_author_function(f, args...; optional = NoOptionalArgument())
+    if !(optional isa NoOptionalArgument) && Base.invokelatest(applicable, f, args..., optional)
+        return Base.invokelatest(f, args..., optional)
+    end
+    Base.invokelatest(f, args...)
+end
+
 """
     convert_to_content_type(result::Any) -> Any
 
@@ -319,9 +384,14 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
         @debug "Version negotiation" client_requested=client_version negotiated=negotiated_version
     end
 
+    # One catalog for both answers: whether the Skills extension is advertised,
+    # and the resources capability that follows from it
+    catalog = skill_catalog(ctx.server)
+    skills_on = !isempty(catalog.skills)
+
     # Get full capabilities including available tools and resources
     current_capabilities = capabilities_to_protocol(
-        ctx.server.config.capabilities,
+        server_capabilities(ctx.server, catalog),
         ctx.server
     )
 
@@ -329,6 +399,16 @@ function handle_initialize(ctx::RequestContext, params::InitializeParams)::Handl
     # clients that negotiated an earlier version (their task metadata is then
     # ignored and tools/call always runs synchronously, per spec)
     supports(negotiated_version, :tasks) || delete!(current_capabilities, "tasks")
+
+    # Extensions are negotiated in `initialize` on legacy sessions too (the
+    # extension lifecycle's documented practice): advertise Skills once a skill
+    # is registered, for hosts that use skills over the legacy handshake. Every
+    # legacy revision gets it: an extension does not depend on the revision, and
+    # the skill files are ordinary resources on all of them
+    if skills_on
+        extensions = get!(() -> LittleDict{String,Any}(), current_capabilities, "extensions")
+        extensions[SKILLS_EXTENSION_ID] = skills_extension_settings()
+    end
 
     # Create initialization result with the negotiated version
     server_info = Dict{String,Any}(
@@ -413,9 +493,13 @@ function handle_set_level(ctx::RequestContext, params::SetLevelParams)::HandlerR
         )
     end
 
+    ctx.state.log_level = mcp_level_to_julia(params.level)
     logger = Logging.global_logger()
     if logger isa MCPLogger
-        logger.min_level = mcp_level_to_julia(params.level)
+        # The logger serves every session, so it lets through what the most verbose of
+        # them asked for; each session's own level is applied where a record is sent
+        logger.min_level = minimum(something(s.log_level, Logging.Info)
+                                   for s in [ctx.state; legacy_session_states(ctx.server)])
         # Re-install: global_logger caches min_enabled_level in the LogState at install
         # time, so a field mutation alone never reaches the @debug/@info early-out check
         Logging.global_logger(logger)
@@ -486,74 +570,181 @@ function handle_list_prompts(ctx::RequestContext, params::ListPromptsParams)::Ha
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list prompts: $e"
+                message=failure_message("Failed to list prompts", e)
             )
         )
     end
 end
 
-function process_template(text::String, arguments::AbstractDict{String,String})
-    # Handle the text character by character to ensure proper brace matching
-    result = text
-    
-    # First, handle conditional blocks
-    while true
-        # Find the start of a conditional block
-        start_idx = findfirst("{?", result)
-        isnothing(start_idx) && break
-        
-        # Find the variable name
-        var_end_idx = findfirst("?", result[start_idx[end]+1:end])
-        isnothing(var_end_idx) && break
-        var_end_idx = var_end_idx[1] + start_idx[end]
-        var_name = result[start_idx[end]+1:var_end_idx-1]
-        
-        # Find the matching closing brace
-        content_start = var_end_idx + 1
-        brace_count = 1
-        content_end = nothing
-        
-        for i in content_start:length(result)
-            if result[i] == '{'
-                brace_count += 1
-            elseif result[i] == '}'
-                brace_count -= 1
-                if brace_count == 0
-                    content_end = i
-                    break
-                end
-            end
-        end
-        
-        isnothing(content_end) && break
-        
-        # Extract the content
-        content = result[content_start:content_end-1]
-        
-        # Process the conditional block
-        if haskey(arguments, var_name)
-            # Replace variables in the content
-            processed_content = content
-            for (key, value) in arguments
-                processed_content = replace(processed_content, "{$key}" => value)
-            end
-            # Replace the entire conditional block with the processed content
-            result = result[1:start_idx[1]-1] * processed_content * result[content_end+1:end]
-        else
-            # Remove the entire conditional block
-            result = result[1:start_idx[1]-1] * result[content_end+1:end]
-        end
-    end
-    
-    # Finally, handle any remaining regular variables
-    for (key, value) in arguments
-        result = replace(result, "{$key}" => value)
-    end
-    
-    return result
+"""
+    process_template(text::AbstractString, arguments::AbstractDict{String,String}) -> String
+
+Fill a prompt template with argument values in one pass over the template.
+
+`{name}` becomes the value of the argument `name`; a placeholder with no such argument
+stays as written. `{?name?content}` becomes `content` (filled the same way, nested
+blocks included) when the argument `name` was given, and nothing otherwise. Only the
+template is scanned: an argument's value is copied to the output and never read as
+template text, so a value that itself holds braces cannot add placeholders or blocks.
+
+# Arguments
+- `text::AbstractString`: The template
+- `arguments::AbstractDict{String,String}`: The argument values by name
+
+# Returns
+- `String`: The filled template
+"""
+function process_template(text::AbstractString, arguments::AbstractDict{String,String})
+    out = IOBuffer()
+    # Names that hold a closing brace cannot be found by reading a placeholder up to
+    # its first closing brace; they are listed once and tried one by one
+    braced_names = String[name for name in keys(arguments) if occursin('}', name)]
+    render_template!(out, text, arguments, braced_names)
+    return String(take!(out))
 end
 
+"""
+    render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String},
+                     braced_names::Vector{String}) -> Nothing
 
+Write `text` to `out` with its placeholders and conditional blocks filled from `arguments`.
+
+# Arguments
+- `out::IO`: Where the filled text goes
+- `text::AbstractString`: The template, or the content of one of its conditional blocks
+- `arguments::AbstractDict{String,String}`: The argument values by name
+- `braced_names::Vector{String}`: The argument names that hold a closing brace
+
+# Returns
+- `Nothing`
+"""
+function render_template!(out::IO, text::AbstractString, arguments::AbstractDict{String,String},
+                          braced_names::Vector{String})
+    i = firstindex(text)
+    stop = lastindex(text)
+    while i <= stop
+        c = text[i]
+        if c == '{'
+            block = template_block_at(text, i)
+            if block !== nothing
+                name, content, after = block
+                haskey(arguments, name) && render_template!(out, content, arguments, braced_names)
+                i = after
+                continue
+            end
+            placeholder = template_placeholder_at(text, i, arguments, braced_names)
+            if placeholder !== nothing
+                value, after = placeholder
+                print(out, value)
+                i = after
+                continue
+            end
+        end
+        print(out, c)
+        i = nextind(text, i)
+    end
+    return nothing
+end
+
+"""
+    template_block_at(text::AbstractString, i::Int) -> Union{Nothing,Tuple{SubString,SubString,Int}}
+
+Read the conditional block `{?name?content}` that opens at index `i` of `text`.
+
+# Arguments
+- `text::AbstractString`: The template
+- `i::Int`: The index of an opening brace
+
+# Returns
+- `nothing` when no complete block opens there (no `?` after the brace, no second `?`,
+  or no matching closing brace), else the name, the content, and the index after the
+  block's closing brace
+"""
+function template_block_at(text::AbstractString, i::Int)
+    stop = lastindex(text)
+    q = nextind(text, i)
+    (q <= stop && text[q] == '?') || return nothing
+    name_start = nextind(text, q)
+    name_end = findnext('?', text, name_start)
+    name_end === nothing && return nothing
+    content_start = nextind(text, name_end)
+    depth = 1
+    k = content_start
+    while k <= stop
+        c = text[k]
+        if c == '{'
+            depth += 1
+        elseif c == '}'
+            depth -= 1
+            if depth == 0
+                name = SubString(text, name_start, prevind(text, name_end))
+                content = SubString(text, content_start, prevind(text, k))
+                return (name, content, nextind(text, k))
+            end
+        end
+        k = nextind(text, k)
+    end
+    return nothing
+end
+
+"""
+    template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String},
+                            braced_names::Vector{String}) -> Union{Nothing,Tuple{String,Int}}
+
+Read the placeholder `{name}` at index `i` of `text` for an argument that was given.
+
+The name is read from the template, up to the next closing brace, and looked up, so
+the cost does not grow with the number of arguments a client sends.
+
+# Arguments
+- `text::AbstractString`: The template
+- `i::Int`: The index of an opening brace
+- `arguments::AbstractDict{String,String}`: The argument values by name
+- `braced_names::Vector{String}`: The argument names that hold a closing brace
+
+# Returns
+- `nothing` when the text there is not `{name}` for a given argument, else the
+  argument's value and the index after the closing brace. When two argument names both
+  fit, the longer one is taken
+"""
+function template_placeholder_at(text::AbstractString, i::Int, arguments::AbstractDict{String,String},
+                                 braced_names::Vector{String})
+    if !isempty(braced_names)
+        rest = SubString(text, i)
+        best = nothing
+        for name in braced_names
+            token = "{" * name * "}"
+            if startswith(rest, token) && (best === nothing || ncodeunits(token) > best[2])
+                best = (arguments[name], ncodeunits(token))
+            end
+        end
+        best === nothing || return (best[1], i + best[2])
+    end
+    closing = findnext('}', text, i)
+    closing === nothing && return nothing
+    name = SubString(text, nextind(text, i), prevind(text, closing))
+    value = get(arguments, name, nothing)
+    value === nothing && return nothing
+    return (value, nextind(text, closing))
+end
+
+"""
+    handle_get_prompt(ctx::RequestContext, params::GetPromptParams) -> HandlerResult
+
+Handle `prompts/get`: check the prompt's required arguments, then produce its
+messages, from the prompt's `handler` when it has one and from its `messages`
+templates otherwise. A handler may return `InputRequired` to ask the client for
+input first (2026-07-28 requests only).
+
+# Arguments
+- `ctx::RequestContext`: The current request context
+- `params::GetPromptParams`: The prompt name and its arguments
+
+# Returns
+- `HandlerResult`: The prompt's description and messages, an `InputRequired` for
+  the modern layer to convert, or an error (unknown prompt, missing required
+  arguments, a handler failure)
+"""
 function handle_get_prompt(ctx::RequestContext, params::GetPromptParams)::HandlerResult
     try
         # Find the prompt
@@ -570,38 +761,57 @@ function handle_get_prompt(ctx::RequestContext, params::GetPromptParams)::Handle
 
         prompt = ctx.server.prompts[prompt_idx]
 
-        # Validate required arguments
-        if !isnothing(params.arguments)
-            missing_args = filter(arg -> arg.required && !haskey(params.arguments, arg.name),
-                prompt.arguments)
+        # One argument dictionary for validation and for the template or handler:
+        # an omitted `arguments` is the same as an empty one
+        args = params.arguments isa Nothing ? Dict{String,String}() :
+               Dict{String,String}(params.arguments)
 
-            if !isempty(missing_args)
-                return HandlerResult(
-                    error=ErrorInfo(
-                        code=ErrorCodes.INVALID_PARAMS,
-                        message="Missing required arguments: $(join(map(a -> a.name, missing_args), ", "))"
-                    )
+        # Validate required arguments
+        missing_args = filter(arg -> arg.required && !haskey(args, arg.name), prompt.arguments)
+        if !isempty(missing_args)
+            return HandlerResult(
+                error=ErrorInfo(
+                    code=ErrorCodes.INVALID_PARAMS,
+                    message="Missing required arguments: $(join(map(a -> a.name, missing_args), ", "))"
                 )
-            end
+            )
         end
 
-        # Get the arguments (empty dict if none provided)
-        args = params.arguments isa Nothing ? LittleDict{String,String}() : params.arguments
-
-        # Process messages with template processor
-        processed_messages = map(prompt.messages) do msg
-            if msg.content isa TextContent
-                # Create new message with processed text
-                PromptMessage(
-                    role = msg.role,
-                    content = TextContent(
-                        type = "text",
-                        text = process_template(msg.content.text, args)
+        processed_messages = if prompt.handler !== nothing
+            # A prompt handler builds the messages itself. Like tool handlers it may
+            # take `(args, ctx)`, dispatched by applicability, and may ask for client
+            # input by returning InputRequired (MRTR), which re-runs it on the retry
+            produced = call_author_function(prompt.handler, args; optional = ctx)
+            if produced isa InputRequired
+                # Legacy sessions have no wire shape for input_required; the modern
+                # layer converts the value
+                ctx.protocol_version === nothing && return HandlerResult(
+                    error=ErrorInfo(
+                        code=ErrorCodes.INVALID_REQUEST,
+                        message="Prompt requires additional client input (input_required), which needs protocol 2026-07-28 or later"
                     )
                 )
-            else
-                # Pass through non-text messages unchanged
-                msg
+                return HandlerResult(
+                    response=JSONRPCResponse(id=ctx.request_id, result=produced)
+                )
+            end
+            prompt_messages(produced)
+        else
+            # Process messages with template processor
+            map(prompt.messages) do msg
+                if msg.content isa TextContent
+                    # Create new message with processed text
+                    PromptMessage(
+                        role = msg.role,
+                        content = TextContent(
+                            type = "text",
+                            text = process_template(msg.content.text, args)
+                        )
+                    )
+                else
+                    # Pass through non-text messages unchanged
+                    msg
+                end
             end
         end
 
@@ -627,11 +837,36 @@ function handle_get_prompt(ctx::RequestContext, params::GetPromptParams)::Handle
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to get prompt: $e"
+                message=failure_message("Failed to get prompt", e)
             )
         )
     end
 end
+
+"""
+    prompt_messages(produced) -> Vector{PromptMessage}
+
+Normalize what a prompt handler returned into the prompt's messages: a
+`PromptMessage`, a content value or a string (each becomes one user message), or a
+vector of any of these.
+
+# Arguments
+- `produced`: The handler's return value
+
+# Returns
+- `Vector{PromptMessage}`: The messages for the `prompts/get` result
+"""
+prompt_messages(m::PromptMessage)::Vector{PromptMessage} = [m]
+prompt_messages(text::AbstractString)::Vector{PromptMessage} =
+    [PromptMessage(content = TextContent(text = String(text)))]
+prompt_messages(c::Union{TextContent,ImageContent,AudioContent,ResourceLink,EmbeddedResource})::Vector{PromptMessage} =
+    [PromptMessage(content = c)]
+prompt_messages(items::AbstractVector)::Vector{PromptMessage} =
+    PromptMessage[m for item in items for m in prompt_messages(item)]
+prompt_messages(::InputRequired) = throw(ArgumentError(
+    "a prompt handler returns InputRequired on its own, not inside a vector of messages"))
+prompt_messages(other) = throw(ArgumentError(
+    "a prompt handler must return PromptMessage(s), content, a string or InputRequired (got $(typeof(other)))"))
 
 # The spec caps completion suggestions at 100 per response
 const COMPLETION_MAX_VALUES = 100
@@ -671,7 +906,7 @@ function completion_values(sources, arg_name::String, value::String,
     haskey(sources, arg_name) || return String[]
     source = sources[arg_name]
     if source isa Function
-        raw = applicable(source, value, context_args) ? source(value, context_args) : source(value)
+        raw = call_author_function(source, value; optional = context_args)
         # A lone string is almost certainly a bug (it would iterate as characters)
         raw isa AbstractString && throw(ArgumentError(
             "completion source for '$(arg_name)' returned a single string; return a collection of strings"))
@@ -739,7 +974,7 @@ function handle_complete(ctx::RequestContext, params::CompleteParams)::HandlerRe
     catch e
         return HandlerResult(error=ErrorInfo(
             code=ErrorCodes.INTERNAL_ERROR,
-            message="Completion source failed: $(e)"))
+            message=failure_message("Completion source failed", e)))
     end
     capped = length(all_values) > COMPLETION_MAX_VALUES ?
              all_values[1:COMPLETION_MAX_VALUES] : all_values
@@ -787,6 +1022,15 @@ function handle_list_resources(ctx::RequestContext, params::ListResourcesParams)
             d
         end
 
+        # Each skill's SKILL.md is listed as an ordinary resource, named and
+        # described from its frontmatter; supporting files are readable but
+        # left out of the listing (skills/list carries the full manifest)
+        listed_skills = skill_catalog(ctx.server).skills
+        if !isempty(listed_skills)
+            resources = vcat(Any[r for r in resources],
+                             Any[skill_file_resource(s, s.files[1]) for s in listed_skills])
+        end
+
         # Create the result dictionary explicitly
         result_dict = LittleDict{String,Any}(
             "resources" => resources
@@ -807,7 +1051,7 @@ function handle_list_resources(ctx::RequestContext, params::ListResourcesParams)
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list resources: $e"
+                message=failure_message("Failed to list resources", e)
             )
         )
     end
@@ -839,6 +1083,36 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
         )
     end
 
+    # A file of a registered skill: served byte-for-byte as its manifest
+    # describes, under the URI its manifest lists, for every spelling of that
+    # URI. This comes before everything else, so nothing registered beside the
+    # skill can answer for its files
+    catalog = skill_catalog(ctx.server)
+    if !isempty(catalog.skills) && skill_scheme(params.uri)
+        # The URI in the one form skill URIs are compared in, computed once
+        key = skill_uri_key(params.uri)
+        skill_contents = key === nothing ? nothing : read_skill_file(catalog, key)
+        skill_contents === nothing || return HandlerResult(
+            response = JSONRPCResponse(
+                id = ctx.request_id,
+                result = ReadResourceResult(contents = skill_contents)
+            )
+        )
+        # Everything under a skill's root is that skill's snapshot: a URI there
+        # that is not one of its files does not exist, whatever resource or
+        # template might otherwise match it (a host would have to treat such a
+        # read as a failed verification, since the skill's manifest does not list
+        # it). A `skill` URI with no comparison form cannot be shown to lie
+        # outside every skill, so it is not served either
+        (key === nothing || skill_root_containing(catalog, key) !== nothing) && return HandlerResult(
+            error=ErrorInfo(
+                code=ErrorCodes.RESOURCE_NOT_FOUND,
+                message="Resource not found: $(params.uri)",
+                data=Dict{String,Any}("uri" => params.uri)
+            )
+        )
+    end
+
     # Find the resource with matching URI
     resource = nothing
     for r in ctx.server.resources
@@ -859,8 +1133,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
                 provider = tmpl.data_provider
                 # Providers may opt into a two-arg form to receive the extracted
                 # template variables (dispatch by applicability, like tool handlers)
-                data = applicable(provider, params.uri, vars) ?
-                       provider(params.uri, vars) : provider(params.uri)
+                data = call_author_function(provider, params.uri; optional = vars)
                 contents = normalize_read_contents(
                     data, params.uri, something(tmpl.mime_type, "application/json"))
                 HandlerResult(
@@ -873,7 +1146,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
                 HandlerResult(
                     error=ErrorInfo(
                         code=ErrorCodes.INTERNAL_ERROR,
-                        message="Error reading resource: $(e)"
+                        message=failure_message("Error reading resource", e)
                     )
                 )
             end
@@ -881,13 +1154,15 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
         return HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.RESOURCE_NOT_FOUND,
-                message="Resource not found: $(params.uri)"
+                message="Resource not found: $(params.uri)",
+                # SEP-2164: name the URI that was not found (SHOULD)
+                data=Dict{String,Any}("uri" => params.uri)
             )
         )
     end
 
     try
-        data = resource.data_provider()
+        data = call_author_function(resource.data_provider)
         contents = normalize_read_contents(data, string(resource.uri), resource.mime_type)
 
         # Use the proper ReadResourceResult struct
@@ -902,7 +1177,7 @@ function handle_read_resource(ctx::RequestContext, params::ReadResourceParams)::
         return HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Error reading resource: $(e)"
+                message=failure_message("Error reading resource", e)
             )
         )
     end
@@ -938,6 +1213,10 @@ function handle_list_resource_templates(ctx::RequestContext,
     )
 end
 
+# Resources one legacy session may subscribe to: a client chooses the URIs, and the server
+# keeps them for as long as the session lasts
+const MAX_SESSION_SUBSCRIPTIONS = 10_000
+
 """
     handle_subscribe_resource(ctx::RequestContext, params::SubscribeParams) -> HandlerResult
 
@@ -956,6 +1235,11 @@ function handle_subscribe_resource(ctx::RequestContext, params::SubscribeParams)
     # Copy-on-write: notify_resource_updated may read this set from an off-loop
     # task, so replace the Set rather than mutating it in place — a field swap
     # always leaves readers with a consistent snapshot
+    if length(ctx.state.wire_subscriptions) >= MAX_SESSION_SUBSCRIPTIONS &&
+       !(params.uri in ctx.state.wire_subscriptions)
+        return HandlerResult(error = ErrorInfo(code = ErrorCodes.INTERNAL_ERROR,
+            message = "resources/subscribe: limit of $(MAX_SESSION_SUBSCRIPTIONS) subscriptions reached"))
+    end
     ctx.state.wire_subscriptions = union(ctx.state.wire_subscriptions, (params.uri,))
     HandlerResult(
         response = JSONRPCResponse(
@@ -1130,7 +1414,7 @@ function validate_tool_headers(tool::MCPTool)::Vector{Tuple{Vector{String},Strin
         # subschema into a proper tree, so the context-aware walk sees exactly
         # what tools/list will emit.
         normalized = try
-            JSON3.read(JSON3.write(tool.input_schema))
+            read_json(JSON3.write(tool.input_schema))
         catch
             throw(ArgumentError(
                 "tool '$(tool.name)': input_schema is not JSON-serializable"))
@@ -1346,12 +1630,14 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
     end
 
     # Apply default values to arguments if not provided
-    args = isnothing(params.arguments) ? LittleDict{String,Any}() : copy(params.arguments)
+    args = isnothing(params.arguments) ? Dict{String,Any}() : copy(params.arguments)
 
-    # Apply defaults for parameters that have them
+    # Apply defaults for parameters that have them. Each call gets its own copy:
+    # a handler that changes a mutable default (push! to a vector) must not change
+    # it for the next caller or in the schema tools/list reports
     for param in tool.parameters
         if !isnothing(param.default) && !haskey(args, param.name)
-            args[param.name] = param.default
+            args[param.name] = deepcopy(param.default)
         end
     end
 
@@ -1408,7 +1694,8 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
             requested_ttl = raw_ttl === nothing ? nothing : round(Int, raw_ttl)
             record = create_task!(ctx.server.tasks, "tools/call";
                                   requested_ttl_ms=requested_ttl,
-                                  principal=task_principal(ctx))
+                                  principal=task_principal(ctx),
+                                  required_scopes=tool.required_scopes)
             # Snapshot the wire shape before spawning so the CreateTaskResult always
             # reports the creation-time "working" status
             wire = lock(ctx.server.tasks.lock) do
@@ -1448,6 +1735,30 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
 end
 
 """
+    missing_arguments(tool::MCPTool, args::AbstractDict) -> Vector{String}
+
+Name the required arguments a call leaves out, defaults already applied: those of
+`parameters` declared `required`, or the top-level `required` list of a tool that gives
+its own `input_schema`.
+
+# Arguments
+- `tool::MCPTool`: The tool
+- `args::AbstractDict`: The call's arguments
+
+# Returns
+- `Vector{String}`: The missing names, empty when the call has them all
+"""
+function missing_arguments(tool::MCPTool, args::AbstractDict)::Vector{String}
+    required = if tool.input_schema === nothing
+        String[p.name for p in tool.parameters if p.required]
+    else
+        listed = get(tool.input_schema, "required", get(tool.input_schema, :required, nothing))
+        listed isa Union{AbstractVector,Tuple} ? String[string(n) for n in listed] : String[]
+    end
+    filter!(name -> !haskey(args, name), required)
+end
+
+"""
     execute_tool_call(tool::MCPTool, args::AbstractDict, ctx::RequestContext)
         -> Union{CallToolResult,ErrorInfo}
 
@@ -1460,12 +1771,19 @@ task-augmented executions.
 function execute_tool_call(tool::MCPTool, args::AbstractDict,
                            ctx::RequestContext)::Union{CallToolResult,ErrorInfo,InputRequired}
     try
+        # Reported inside the result, as the specification asks for input errors: that is
+        # what the model reads, and it can correct the call
+        absent = missing_arguments(tool, args)
+        isempty(absent) || return CallToolResult(is_error = true, content = Dict{String,Any}[
+            Dict{String,Any}("type" => "text",
+                             "text" => "Missing required argument$(length(absent) > 1 ? "s" : ""): $(join(absent, ", "))")])
+
         # Call the tool handler. Handlers may opt into a context-aware form
         # `handler(args, ctx)` to access the RequestContext — `ctx.authenticated_user`,
         # progress reporting via `send_progress(ctx, ...)`, the request id, etc.; the
         # plain `handler(args)` form keeps working. Dispatch by applicability (not by
         # catching MethodError, which would mask errors thrown inside a handler).
-        result = applicable(tool.handler, args, ctx) ? tool.handler(args, ctx) : tool.handler(args)
+        result = call_author_function(tool.handler, args; optional = ctx)
 
         # Check if the handler returned a complete CallToolResult
         if result isa CallToolResult
@@ -1476,6 +1794,12 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
         # The handler needs client input (MRTR): pass through untouched
         if result isa InputRequired
             return result
+        end
+
+        # A handler with nothing to say returns `nothing` or `missing`: an empty
+        # content array, whatever the declared return_type
+        if result === nothing || result === missing
+            return CallToolResult(content=Dict{String,Any}[], is_error=false)
         end
 
         # Apply the documented convenience conversions (Dict/String/bytes -> Content)
@@ -1526,10 +1850,70 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
     catch e
         ErrorInfo(
             code=ErrorCodes.INTERNAL_ERROR,
-            message="Tool execution failed: $(e)"
+            message=tool_failure_message(e)
         )
     end
 end
+
+"""
+    AuthoredError
+
+The exceptions whose text is written to be read: `error("...")`, `ArgumentError` and a
+failed `@assert`. Only these are quoted to a client; any other exception can hold the
+server's own values (a `MethodError` holds every argument of the failed call, an HTTP
+client's error holds the request with its keys).
+"""
+const AuthoredError = Union{ErrorException,ArgumentError,AssertionError}
+
+"""
+    failure_message(prefix::AbstractString, e) -> String
+
+Write the message a client gets when a caller's function, or a step of the server, threw
+`e`. Call it from the `catch` block: an exception whose text is withheld from the client
+is written to the operator's log in full, with its stack trace.
+
+# Arguments
+- `prefix::AbstractString`: What failed, such as `Tool execution failed`
+- `e`: The exception
+
+# Returns
+- `String`: The prefix, a colon, and the exception as Julia shows it for an
+  [`AuthoredError`](@ref), or the name of its type for any other. A message is always
+  returned, so the request is answered and a background task ends
+"""
+function failure_message(prefix::AbstractString, e)::String
+    if e isa AuthoredError
+        try
+            return "$(prefix): $(e)"
+        catch  # a message that cannot be shown
+        end
+    end
+    trace = try
+        sprint(showerror, e, catch_backtrace())
+    catch  # an exception that cannot be shown
+        string(typeof(e))
+    end
+    # `exception` keeps the record from the client (see `client_may_see`). Best effort: a
+    # logger that throws must not lose the reply
+    try
+        @error "$(prefix)" exception=e trace
+    catch
+    end
+    "$(prefix): $(nameof(typeof(e)))"
+end
+
+"""
+    tool_failure_message(e) -> String
+
+Write the error message for a tool handler that threw `e`.
+
+# Arguments
+- `e`: The exception
+
+# Returns
+- `String`: `Tool execution failed: ` followed by what `failure_message` tells a client
+"""
+tool_failure_message(e)::String = failure_message("Tool execution failed", e)
 
 #= MCP Tasks (SEP-1686, experimental) — task-augmented tools/call + tasks/* methods =#
 
@@ -1555,11 +1939,13 @@ end
 """
     task_principal(ctx::RequestContext) -> Union{String,Nothing}
 
-The authorization principal tasks are bound to: the authenticated subject when HTTP
-auth is enabled, otherwise `nothing` (single-user transports like stdio).
+The authorization principal tasks are bound to: the provider and subject of the
+request's user, in the form [`principal_identity`](@ref) writes (two providers can
+issue the same subject, so the subject alone names no one), or `nothing` when the
+request carries no user (single-user transports like stdio).
 """
 task_principal(ctx::RequestContext) =
-    ctx.authenticated_user === nothing ? nothing : ctx.authenticated_user.subject
+    ctx.authenticated_user === nothing ? nothing : principal_identity(ctx.authenticated_user)
 
 """
     tasks_list_offered(server::Server) -> Bool
@@ -1572,7 +1958,9 @@ function tasks_list_offered(server::Server)::Bool
     cap_idx = findfirst(c -> c isa TaskCapability, server.config.capabilities)
     cap_idx === nothing && return false
     server.config.capabilities[cap_idx].list || return false
-    !(server.transport isa HttpTransport && server.transport.auth === nothing)
+    # is_auth_enabled, not `auth === nothing`: disable_auth() installs an auth
+    # object under which every caller is the same anonymous requestor
+    !(server.transport isa HttpTransport && !is_auth_enabled(server.transport))
 end
 
 """
@@ -1585,6 +1973,57 @@ function tasks_cancel_offered(server::Server)::Bool
     cap_idx = findfirst(c -> c isa TaskCapability, server.config.capabilities)
     cap_idx === nothing && return false
     server.config.capabilities[cap_idx].cancel
+end
+
+"""
+    with_background_task_logs(f, server::Server)
+
+Run `f`, the handler of a legacy background task, so that its log records go where
+the transport allows. Where [`task_pushes_allowed`](@ref) is `false` they are written
+to the server's own log stream and never sent to a client. The rule is installed as
+the logger and not as a task-local flag, so it also holds in the tasks the handler
+starts: those inherit the logger, not the flag.
+
+# Arguments
+- `f`: The function to run, called with no arguments
+- `server::Server`: The server whose transport decides
+
+# Returns
+- What `f` returns
+"""
+function with_background_task_logs(f, server::Server)
+    transport = server.transport
+    logger = Logging.current_logger()
+    # A logger that is not the package's own never sends to a client
+    (transport === nothing || task_pushes_allowed(transport) || !(logger isa MCPLogger)) && return f()
+    # No route and no level: a scope that delivers nothing
+    with_logger(f, ModernRequestLogger(logger, transport, nothing, nothing))
+end
+
+"""
+    with_legacy_request_logs(f, server::Server, state::ServerState)
+
+Run `f`, the handling of a legacy request over HTTP, so that its log records travel on
+that request's own reply stream, at the level its session chose, and on no other. The
+rule is installed as the logger, which the tasks a handler starts inherit: a record one
+of them writes after the reply goes to the server's log, not to whichever client listens.
+
+# Arguments
+- `f`: The function to run, called with no arguments
+- `server::Server`: The server
+- `state::ServerState`: The state of the request's session
+
+# Returns
+- What `f` returns
+"""
+function with_legacy_request_logs(f, server::Server, state::ServerState)
+    route = get(task_local_storage(), :mcp_notification_route, nothing)
+    logger = Logging.current_logger()
+    # Without a route (stdio) there is one client, and everything may go to it
+    (route === nothing || !(logger isa MCPLogger) || logger.transport !== server.transport ||
+     !logger.transport_active[]) && return f()
+    level = julia_level_to_mcp(something(state.log_level, Logging.Info))
+    with_logger(f, ModernRequestLogger(logger, server.transport, route, level))
 end
 
 """
@@ -1610,10 +2049,12 @@ function spawn_task_execution!(ctx::RequestContext, tool::MCPTool, args::Abstrac
     )
     Threads.@spawn begin
         outcome = try
-            execute_tool_call(tool, args, task_ctx)
+            with_background_task_logs(server) do
+                execute_tool_call(tool, args, task_ctx)
+            end
         catch e
             # execute_tool_call catches handler errors itself; this guards the glue
-            ErrorInfo(code=ErrorCodes.INTERNAL_ERROR, message="Tool execution failed: $(e)")
+            ErrorInfo(code=ErrorCodes.INTERNAL_ERROR, message=tool_failure_message(e))
         end
         # Legacy SEP-1686 tasks have no wire shape for input_required — mid-task
         # input is a modern tasks-extension flow (task_await_input / tasks/update)
@@ -1639,6 +2080,7 @@ not rely on these notifications per spec).
 function notify_task_status(server::Server, record::TaskRecord)::Nothing
     transport = server.transport
     transport === nothing && return nothing
+    task_pushes_allowed(transport) || return nothing
     params = lock(server.tasks.lock) do
         Dict{String,Any}(task_wire(record))
     end
@@ -1726,7 +2168,8 @@ function handle_get_task(ctx::RequestContext, params::GetTaskParams)::HandlerRes
     tasks_supported(ctx) || return tasks_unsupported_result("tasks/get")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
     wire = lock(store.lock) do
         task_wire(record)
     end
@@ -1747,7 +2190,8 @@ function handle_task_result(ctx::RequestContext, params::TaskResultParams)::Hand
     tasks_supported(ctx) || return tasks_unsupported_result("tasks/result")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
 
     immediate = lock(store.lock) do
         task_is_terminal(record) ? task_terminal_response(ctx.request_id, record) : nothing
@@ -1786,7 +2230,8 @@ function handle_cancel_task(ctx::RequestContext, params::CancelTaskParams)::Hand
     tasks_cancel_offered(ctx.server) || return tasks_unsupported_result("tasks/cancel")
     store = ctx.server.tasks
     record = get_task(store, params.taskId, task_principal(ctx))
-    record === nothing && return task_not_found_result()
+    # The token of this request may hold fewer scopes than the one that made the call
+    (record === nothing || !ext_task_authorized(ctx, record)) && return task_not_found_result()
 
     if cancel_task!(store, record)
         notify_task_status(ctx.server, record)
@@ -1912,7 +2357,7 @@ function handle_list_tools(ctx::RequestContext, params::ListToolsParams)::Handle
         HandlerResult(
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Failed to list tools: $e"
+                message=failure_message("Failed to list tools", e)
             )
         )
     end
@@ -1988,8 +2433,10 @@ function handle_request(server::Server, state::ServerState, request::Request;
     # below this branch is the legacy (initialize-handshake) era. server/discover is
     # modern-only, so it always routes modern — a discover missing its required _meta
     # fields must get the modern validation error (-32602), not fall through to the
-    # legacy era's "unknown method".
-    if request.meta.protocol_version !== nothing || request.method == "server/discover"
+    # legacy era's "unknown method". A version that is present but not a string
+    # goes there too, to be refused: it is not a legacy request.
+    if request.meta.protocol_version !== nothing || request.meta.has_protocol_version ||
+       request.method == "server/discover"
         return handle_modern_request(server, state, request; authenticated_user=authenticated_user,
                                      param_headers=param_headers)
     end
@@ -1999,7 +2446,8 @@ function handle_request(server::Server, state::ServerState, request::Request;
         state=state,
         request_id=request.id,
         progress_token=request.meta.progress_token,
-        authenticated_user=authenticated_user
+        authenticated_user=authenticated_user,
+        route=get(task_local_storage(), :mcp_notification_route, nothing)
     )
 
     request_start = time()
@@ -2058,6 +2506,26 @@ function handle_request(server::Server, state::ServerState, request::Request;
                 # Handle null params (cursor is optional)
                 params = isnothing(request.params) ? ListTasksParams() : request.params::ListTasksParams
                 handle_list_tasks(ctx, params)
+            elseif request.method in SKILLS_METHODS && skills_enabled(ctx.server) &&
+                   ctx.state.protocol_version !== nothing
+                # Skills extension on a legacy session that has negotiated a
+                # revision through `initialize` (where the extension is
+                # advertised); isa guards, since malformed params are the client's
+                # error (-32602). Absent params mean the first page; params that
+                # were sent but could not be read do not
+                if request.method == "skills/list" && !request.meta.params_invalid
+                    handle_list_skills(ctx, request.params isa ListSkillsParams ?
+                                            request.params : ListSkillsParams())
+                elseif request.method == "skills/get" && request.params isa GetSkillParams
+                    handle_get_skill(ctx, request.params)
+                elseif request.method == "resources/directory/read" &&
+                       request.params isa ReadResourceDirectoryParams
+                    handle_read_resource_directory(ctx, request.params)
+                else
+                    HandlerResult(error=ErrorInfo(
+                        code=ErrorCodes.INVALID_PARAMS,
+                        message="Invalid params for $(request.method)"))
+                end
             else
                 HandlerResult(
                     error=ErrorInfo(
@@ -2069,7 +2537,7 @@ function handle_request(server::Server, state::ServerState, request::Request;
 
         # Request-lifecycle log line: quiet by default (Debug); enable at runtime with
         # logging/setLevel "debug" to see method/id/duration/outcome per request
-        @debug "request completed" method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
+        @debug REQUEST_LOG_MESSAGE method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
 
         # Return response or error. A deferred result (e.g. a blocking tasks/result)
         # returns nothing: the response will be delivered later via deliver_response.
@@ -2087,7 +2555,7 @@ function handle_request(server::Server, state::ServerState, request::Request;
             id=ctx.request_id,
             error=ErrorInfo(
                 code=ErrorCodes.INTERNAL_ERROR,
-                message="Internal error: $(e)"
+                message=failure_message("Internal error", e)
             )
         )
     end

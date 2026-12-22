@@ -277,14 +277,17 @@
             @test haskey(resp, "result")  # legacy tools/list, no -32603
         end
 
-        # Non-string protocolVersion -> treated as absent -> legacy
-        resp = roundtrip(server, state, Dict(
-            "jsonrpc" => "2.0", "id" => 28, "method" => "tools/list",
-            "params" => Dict("_meta" => Dict(
-                "io.modelcontextprotocol/protocolVersion" => 2026,
-                "io.modelcontextprotocol/clientCapabilities" => Dict()))))
-        @test haskey(resp, "result")
-        @test !haskey(resp["result"], "resultType")
+        # Non-string protocolVersion -> the client's error, not a legacy request
+        for version in (2026, nothing, Dict("v" => "2026-07-28"))
+            resp = roundtrip(server, state, Dict(
+                "jsonrpc" => "2.0", "id" => 28, "method" => "tools/list",
+                "params" => Dict("_meta" => Dict(
+                    "io.modelcontextprotocol/protocolVersion" => version,
+                    "io.modelcontextprotocol/clientCapabilities" => Dict()))))
+            @test !haskey(resp, "result")
+            @test resp["error"]["code"] == -32602 && resp["id"] == 28
+            @test occursin("must be a string", resp["error"]["message"])
+        end
 
         # Non-object clientCapabilities -> missing required field -> -32602
         resp = roundtrip(server, state, Dict(

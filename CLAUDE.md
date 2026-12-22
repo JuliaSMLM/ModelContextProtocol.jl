@@ -379,11 +379,13 @@ end
   set on modern requests, with `ctx.state.protocol_version`, set on legacy sessions).
 - `send_progress(ctx, progress; total, message)` is a safe no-op (returns `false`) when the
   client sent no `progressToken` or no transport is connected.
-- Delivery is transport-polymorphic via `send_notification`: stdio writes to stdout
-  (responses and notifications share the stream); Streamable HTTP queues to the SSE
-  notification stream, out-of-band from the request/response channel — never call
-  `write_message` for notifications on HTTP (it routes into the calling request's
-  response channel).
+- Delivery is per transport: stdio writes to stdout (responses and notifications share
+  the stream); over Streamable HTTP progress travels on the request's own reply stream,
+  found through `ctx.route` and not through task-local storage, which a task the handler
+  starts does not inherit. A message with no route goes to the standalone `GET` stream,
+  which every connected client may read: put nothing there that belongs to one caller.
+  Never call `write_message` for notifications on HTTP (it routes into the calling
+  request's response channel).
 - `RequestContext` is intentionally NOT exported: handlers use the `ctx` value and
   exported helpers without naming the type, keeping its shape free to evolve.
 - Note: synchronous requests are processed serially by a single server loop. For long
@@ -452,10 +454,12 @@ mirroring the body, -32020), status mapping (404/-32601, 400/-32022), session-ig
 and 405 on GET. `subscriptions/listen` replaces the GET stream and
 `resources/subscribe` (ack-first, `subscriptionId`-tagged, filtered; announce changes
 with the exported `notify_list_changed` / `notify_resource_updated`). MRTR
-(SEP-2322) is in: tool handlers return `InputRequired` (built from
-`elicit_request`/`sampling_request`/`roots_request`) and re-run on the client's
-retry with `input_responses(ctx)`/`input_state(ctx)`; undeclared capabilities →
--32021 with `requiredCapabilities`; `requestState` is HMAC-bound to principal +
+(SEP-2322) is in: tool handlers and prompt handlers (`MCPPrompt(handler=...)`)
+return `InputRequired` (built from `elicit_request`/`elicit_url_request`/
+`sampling_request`/`roots_request`) and re-run on the client's retry with
+`input_responses(ctx)`/`input_state(ctx)`; elicitation is mode-aware (form and
+URL mode; `client_supports(ctx, request)` lets a handler check first);
+undeclared capabilities → -32021 with `requiredCapabilities`; `requestState` is HMAC-bound to principal +
 TTL + original-params digest. Per-request `logLevel` (SEP-2575) is in: a request
 whose `_meta` sets `io.modelcontextprotocol/logLevel` receives
 `notifications/message` at-or-above that level on its OWN response stream only
@@ -482,13 +486,17 @@ accepted, not-outstanding keys ignored, pending-empty → back to `working`;
 cancel unblocks the waiter via the exported `TaskCancelledException`;
 undeclared-capability requests refuse at the await, failing the task). The
 conformance `tasks-*` scenarios — including `tasks-mrtr-input` and
-`tasks-mrtr-composition` — pass all substantive checks (the suite's wire-schema
-validator lacks the extension's CreateTaskResult shape — upstream harness gap).
+`tasks-mrtr-composition` — pass every check the suite runs (its former
+wire-schema gap for the extension's CreateTaskResult shape is fixed upstream at
+the current pin; `tasks-status-notifications` is skipped by the suite, so
+notification delivery is covered by the package's own tests only).
 The draft `server-stateless` conformance scenario passes 30/30, and
 `completion/complete` is served in both eras (prompt arguments + template
 variables from per-component `completions` sources; `CompletionCapability`
 advertised in initialize and `server/discover`) — the modern-dated suite passes
-40/40. `notifications/tasks` is in: `subscriptions/listen` accepts a `taskIds`
+41/41, and the frozen `--requirements 2026-07-28` set passes 196/196 (all 14
+MRTR `input-required-result-*` scenarios). `resources/read` providers cannot
+return `InputRequired` yet; no scenario covers that. `notifications/tasks` is in: `subscriptions/listen` accepts a `taskIds`
 filter (-32021 without the declared extension; ack echoes only the ids the
 requestor could `tasks/get`), and every extension-era status transition pushes
 the complete DetailedTask to subscribed streams. `x-mcp-header` parameter
@@ -496,11 +504,13 @@ mirroring is in too (`ToolParameter(header=...)` or raw-schema `x-mcp-header`;
 `Mcp-Param-<suffix>` validated against the body with strict Base64 sentinel
 handling, -32020/400 on violation; conformance
 `http-custom-header-server-validation` 10/10) — **the modern-era surface is
-complete: nothing on the 2026-07-28 spec's server side remains unimplemented.**
+complete: every MUST of the 2026-07-28 spec's server side is implemented.** One
+optional piece is not: `resources/read` providers cannot return `InputRequired`
+(the spec permits MRTR there; tools and prompts can).
 
 ### ✅ Implemented
 
-- **Transports**: stdio; Streamable HTTP + SSE; session management (`Mcp-Session-Id`);
+- **Transports**: stdio; Streamable HTTP + SSE; one session per legacy client (`Mcp-Session-Id`, `HttpSession`);
   Origin validation, localhost-by-default, secure session IDs; JSON-RPC 2.0 with batch
   rejection per spec
 - **Version negotiation + feature gating**: `supports(version, :feature)` (merge
@@ -521,10 +531,42 @@ complete: nothing on the 2026-07-28 spec's server side remains unimplemented.**
   `tasks/get`, blocking `tasks/result` (delivered out-of-loop via
   `capture_response_route`/`deliver_response` so the serial loop stays free),
   `tasks/cancel` (terminal cancels rejected -32602), paginated `tasks/list`,
-  `notifications/tasks/status`; principal-bound under HTTP auth, `tasks/list` withheld
+  `notifications/tasks/status` (stdio only; a background task pushes nothing over HTTP);
+  bound to provider and subject under HTTP auth, `tasks/list` withheld
   on unauthenticated HTTP; capability only advertised to 2025-11-25 sessions (older
   sessions: task metadata ignored, sync execution per spec); `task_cancelled(ctx)` for
   cooperative cancellation
+- **Skills extension (SEP-2640, `io.modelcontextprotocol/skills`, Beta)**:
+  `MCPSkill(path=... | body=..., description=...)` registered via
+  `mcp_server(skills=...)`/`register!`. A skill is a sealed snapshot
+  (`src/features/skills.jl`): files read once, digest/size computed from the served
+  bytes, and the `SKILL.md` header WRITTEN by the package (`key: <JSON value>` lines,
+  extra-escaped) from the same frontmatter `skills/list` reports — hosts deep-compare
+  the two, and an on-disk header is replaced, never parsed (no YAML dependency, by
+  decision). `skills/list`/`skills/get`/`resources/directory/read`
+  (`src/protocol/skills.jl`) in both eras, skill files via `resources/read`, SKILL.md
+  listed in `resources/list`; advertised (`directoryRead: true`) in `server/discover`
+  and legacy `initialize` only while a skill is registered (methods are -32601
+  otherwise). The extension's limits (512 files, 16 MiB) are errors; host-specific
+  ones (Claude Code: SKILL.md 1 MB, URI 2048 bytes, 100 skills, 512 KiB listing,
+  header collection count and depth) are warnings. Nested skills are refused; a
+  skill file's URI cannot be taken by a resource (either order); the server serves
+  its own copy of a registered skill; registration is serialized by a lock and
+  published as one `SkillCatalog` (read with `skill_catalog(server)`); everything
+  under a skill's root URI is reserved for its snapshot, with URIs compared in the
+  form `skill_uri_key` writes (scheme and authority lowercased, percent-escapes and
+  dot segments resolved). The `resources` capability a skill needs is derived from
+  the catalog by `server_capabilities(server)`: anything that asks about the
+  resources capability reads through it (Tasks and Logging readers may read
+  `server.config.capabilities`, which registration never replaces). In the `skill`
+  scheme a URI with no comparison form (userinfo, a port, a query, a fragment, a
+  malformed escape) is neither registered nor served while a skill is registered.
+  A skill folder is read through open directory handles on POSIX (`openat`, no
+  symbolic links followed). Frontmatter keys `<<` and `__proto__` are refused. Tests read the
+  generated header with YAML.jl (a test-only dependency).
+  Conformance `sep-2640-skills-*` pass 32/32, 6/6, 7/7. Claude Code reads skills only
+  on a 2026-07-28 connection, and a stdio server slow to answer the first probe is
+  connected as legacy for that session (see `dev/claude_code/README.md`)
 - **Tasks extension (SEP-2663, modern era), complete**: `task_detach(ctx)`
   server-directed handoff, `tasks/get`/`tasks/update`/`tasks/cancel` with -32021
   capability gating, era-isolated from the legacy store, `task_await_input(ctx, ...)`
@@ -552,10 +594,12 @@ complete: nothing on the 2026-07-28 spec's server side remains unimplemented.**
 ### ❌ Not Yet Implemented
 
 - **OAuth Authorization Server** (token issuance — DCR, PKCE; tracked in issue #51) and
-  remaining RS hardening (per-tool scopes, SSE principal binding)
+  remaining RS hardening (scopes on resources and prompts)
 - **Legacy-era elicitation/sampling** (server-initiated requests; the modern era
   covers these via MRTR `input_required` instead — the four remaining legacy
   conformance failures are exactly this surface, a documented non-goal)
+- **MRTR from `resources/read`** (a resource provider asking the client for input;
+  optional in the spec, offered for tools and prompts only)
 - **Stream resumption** (Last-Event-ID); **concurrent SYNC request handling** (Tasks give
   long calls background execution, but plain requests still go through the single serialized
   server loop today)
