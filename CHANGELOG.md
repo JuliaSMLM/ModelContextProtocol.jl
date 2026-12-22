@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-22
+
 ### Added
 
 - HTTP.jl 2 (2.13.5 or later) is supported, beside HTTP.jl 1 (1.10 or later). Julia's
@@ -1273,7 +1275,8 @@ sessions (`2024-11-05`…`2025-11-25`) remain fully compatible.
 - stdio transport
 - Basic protocol compliance
 
-[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.6.1...v0.7.0
