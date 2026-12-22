@@ -38,10 +38,15 @@ server = mcp_server(
   `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`
 - **Conformance**: measured against the official MCP conformance suite in CI on every PR
   (modern-dated 41/41, `server-stateless` 30/30, header validation 14/14, custom headers
-  10/10, the tasks-extension scenarios, and all 14 MRTR input-request scenarios)
+  10/10, the tasks-extension scenarios, all 14 MRTR input-request scenarios, and the
+  three Skills-extension scenarios)
 - **Transports**: stdio (default) and Streamable HTTP with SSE — session management for
   legacy sessions, stateless per-request handling in the modern era
 - **Content types**: text, image, audio, embedded resources, and `resource_link` references
+- **Skills** (Skills extension, Beta): serve [Agent Skills](https://agentskills.io/)
+  from a folder with `MCPSkill(path = ..., description = ...)`, for hosts that support
+  the extension. Built against the checks Claude Code applies before it loads a skill;
+  a load in Claude Code has not been observed yet
 - **Structured tool output**: declare an `output_schema`, return `structuredContent`
 - **Tool annotations**: behavioral hints (`readOnlyHint`, `destructiveHint`, …) for client trust decisions
 - **Progress notifications**: long-running tools report progress via context-aware handlers

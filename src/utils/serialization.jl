@@ -150,54 +150,43 @@ Base.convert(::Type{Dict{String,Any}}, content::Content) = Dict{String,Any}(cont
 
 
 """
-    WireStyle()
+    Lowered(value)
 
-The JSON.jl style for every value this package writes to the wire.
-It behaves exactly as JSON.jl's default style, except that a value supplied by a handler or provider passes through `user_wire_value` first.
-That is where a provider type's own wire mapping is applied, for example a `StructTypes.lower` method when StructTypes is loaded.
+A value that came out of `JSON.lower`. JSON.jl asks `JSON.lower` of everything it writes; this
+answers with the value itself, so that it is not lowered a second time.
 """
-struct WireStyle <: JSON.JSONStyle end
+struct Lowered
+    value::Any
+end
+JSON.StructUtils.lower(x::Lowered) = x.value
 
 """
     USER_WIRE_LOWER
 
-The lowering applied to handler- and provider-supplied values before they are written, or `nothing` for none.
-The StructTypes extension installs one that honors a type's StructTypes mapping, as JSON3 did.
+The function that puts what a handler or provider returned in the form its types say in
+StructTypes, and tells whether one did. The StructTypes extension installs it when
+StructTypes is loaded; JSON.jl's own rules (`JSON.lower`, field tags) need nothing here,
+since JSON.jl applies them.
 """
-const USER_WIRE_LOWER = Ref{Any}(nothing)
+const USER_WIRE_LOWER = Ref{Any}((x, look) -> (x, false))
 
 """
-    user_wire_value(x) -> Any
+    mapped_wire_value(x, look::Bool=false) -> (value, found::Bool)
 
-Apply the installed provider lowering to `x`, repeating until it no longer changes, or return `x` when none is installed.
-
-# Arguments
-- `x`: A value supplied by a handler or provider
-
-# Returns
-- `Any`: The value to write
+`x` with every value of a StructTypes-mapped type in its mapped form, and whether it held
+one. Runs in the newest world: StructTypes, a type or its mapping may be defined after the
+server loop started. With `look`, no generator is run and no `JSON.lower` called.
 """
-function user_wire_value(@nospecialize(x))
-    lower = USER_WIRE_LOWER[]
-    lower === nothing && return x
-    # A mapping may lower to another mapped type; the bound stops a mapping that never settles.
-    for _ in 1:16
-        y = lower(x)
-        y === x && return x
-        x = y
-    end
-    return x
-end
+mapped_wire_value(@nospecialize(x), look::Bool = false) =
+    Base.invokelatest(USER_WIRE_LOWER[], x, look)::Tuple{Any,Bool}
 
-# The writer calls applyany for a value held in an Any-typed container (Dict{String,Any}, Vector{Any}) whose type is not one JSON.jl writes natively, which is where provider values sit in tool results, structuredContent and resource data.
-# A provider value in a concretely typed container or field is written by JSON.jl's own rules; define JSON.lower for such a type to control its form.
-JSON.applyany(st::WireStyle, f, key, @nospecialize(value)) =
-    f(key, JSON.StructUtils.lower(st, user_wire_value(value)))
+wire_value(@nospecialize(x)) = first(mapped_wire_value(x))
 
 """
     wire_json(x) -> String
 
-Serialize `x` for the wire with `WireStyle`, so provider values keep their own wire mapping.
+Write `x` as the text of a protocol message: values of a caller's types in their own mapped
+form, and what is not UTF-8 replaced (see [`valid_utf8`](@ref)).
 
 # Arguments
 - `x`: The value to serialize
@@ -205,4 +194,31 @@ Serialize `x` for the wire with `WireStyle`, so provider values keep their own w
 # Returns
 - `String`: The JSON text
 """
-wire_json(x) = JSON.json(user_wire_value(x); style = WireStyle())
+wire_json(@nospecialize(x))::String = valid_utf8(Base.invokelatest(JSON.json, wire_value(x))::String)
+
+# Types whose entries are what they show: a dictionary type of a caller may have a mapping
+plain_container(@nospecialize(x)) = parentmodule(typeof(x)) in (Base, Core, OrderedCollections, JSON)
+
+"""
+    wire_entries(x::AbstractDict) -> AbstractDict
+
+The entries of a dictionary a caller returned, to merge with others: of a type of the
+caller's, those its mapping leaves, and not those it holds.
+"""
+function wire_entries(x::AbstractDict)
+    plain_container(x) && return x
+    entries = JSON.parse(wire_json(x))
+    entries isa AbstractDict ? entries : LittleDict{String,Any}()
+end
+
+"""
+    wire_text(x::AbstractString) -> String
+
+The text a caller returned; of a string type of the caller's, what its mapping makes of it.
+"""
+function wire_text(x::AbstractString)::String
+    plain_container(x) && return String(x)
+    json = wire_json(x)
+    text = JSON.parse(json)
+    text isa AbstractString ? String(text) : json
+end

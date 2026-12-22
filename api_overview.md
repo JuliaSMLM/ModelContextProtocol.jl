@@ -13,6 +13,7 @@
   - [Tools](#tools)
   - [Resources](#resources)
   - [Prompts](#prompts)
+  - [Skills](#skills)
   - [Icons](#icons)
 - [Content Types](#content-types)
 - [Control Types](#control-types)
@@ -529,14 +530,10 @@ ToolParameter(;
 ```julia
 calc_tool = MCPTool(
     name = "calculate",
-    description = "Evaluate math expressions",
+    description = "Divide two numbers",
     parameters = [
-        ToolParameter(
-            name = "expression",
-            type = "string",
-            description = "Math expression to evaluate",
-            required = true
-        ),
+        ToolParameter(name = "a", type = "number", description = "Dividend", required = true),
+        ToolParameter(name = "b", type = "number", description = "Divisor", required = true),
         ToolParameter(
             name = "precision",
             type = "number",
@@ -545,7 +542,7 @@ calc_tool = MCPTool(
         )
     ],
     handler = function(params)
-        result = eval(Meta.parse(params["expression"]))
+        result = params["a"] / params["b"]
         precision = get(params, "precision", 2)  # Uses default
         TextContent(text = string(round(result, digits=Int(precision))))
     end
@@ -905,6 +902,64 @@ analysis_prompt = MCPPrompt(
 )
 ```
 
+### Skills
+
+Serve [Agent Skills](https://agentskills.io/) through the Skills extension
+(`io.modelcontextprotocol/skills`, Beta). A skill is a `SKILL.md` of instructions plus
+supporting files, published at `skill://[<prefix>/]<name>/...`.
+
+```julia
+MCPSkill(;
+    description::String,                       # What it does and when to use it (shown to the model)
+    path = nothing,                            # Skill folder containing SKILL.md, OR
+    body = nothing,                            # the instructions, for a skill built in memory
+    name = nothing,                            # 1-64 lowercase letters/digits/single hyphens;
+                                               #   defaults to the folder name with `path`, required with `body`
+    files = Dict(),                            # With `body`: relative path => String or bytes
+    prefix::String = "",                       # Optional path before the name, e.g. "acme/billing"
+    frontmatter = Dict(),                      # Further frontmatter fields (JSON-compatible values)
+    _meta = nothing                            # Optional _meta for the skill entry
+)
+
+server = mcp_server(name = "billing", skills = MCPSkill(path = "skills/refunds", description = "..."))
+register!(server, another_skill)
+```
+
+- **Snapshot:** files are read once at construction; size and SHA-256 digest come from
+  the bytes served. Rebuild the `MCPSkill` (restart the server) to pick up edits.
+- **Header:** the served `SKILL.md` gets a frontmatter header written by the package
+  from `name`, `description` and `frontmatter`. A header already in the file is
+  replaced, not parsed (hosts compare the header with the listed frontmatter and
+  refuse a mismatch; writing it removes that failure). No YAML dependency.
+- **From a folder:** every regular file is served; dotfiles, dot-directories and
+  symlinks are skipped. On POSIX the folder is read through open directory handles
+  (no link is followed, even one put there while the skill is built); on Windows,
+  by path. File names are percent-encoded in URIs.
+- **Skill URIs:** compared in one form (lowercase scheme and authority, normalized
+  escapes, dot segments resolved). While a skill is registered, a `skill` URI with
+  userinfo, a port, a query, a fragment or a malformed escape is neither registered
+  nor served.
+- **Limits:** more than 512 files or 16 MiB per skill is an `ArgumentError` (the
+  extension's limits). Host-specific limits (SKILL.md over 1 MB, URI over 2048 bytes,
+  frontmatter over 64 KiB, with more than 256 lists and maps or nested deeper than 64
+  levels, over 100 skills per server, a listing over 512 KiB) only warn. The
+  frontmatter keys `<<` and `__proto__` are refused.
+- **Served:** `skills/list`, `skills/get`, `resources/directory/read`, the files via
+  `resources/read`, and each `SKILL.md` in `resources/list`, in both eras. The extension
+  is advertised (`directoryRead: true`) only while a skill is registered; registering
+  one declares the `resources` capability if missing.
+- `MCPSkill` fields: `name`, `description`, `uri` (the SKILL.md URI), `root`,
+  `frontmatter`, `files` (internal `SkillFile` values: `uri`, `path`, `mime_type`,
+  `content` (an immutable `String` of the bytes), `digest`, `text`), `directories`,
+  `_meta`. They describe the snapshot: the server serves its own copy, and a skill
+  changed after construction is refused at registration.
+- **Not supported:** nested skills (a skill inside another registered skill's folder
+  URI); registering a resource at a skill file's URI, or the reverse.
+- **Checked at construction:** name (1-64 lowercase ASCII letters, digits, single
+  hyphens), description (at most 1024 characters), the Agent Skills fields (`license`,
+  `compatibility`, `allowed-tools` strings; `metadata` string to string), valid UTF-8
+  throughout.
+
 ### Icons
 
 #### `MCPIcon`
@@ -1136,8 +1191,8 @@ long_tool = MCPTool(
 - Security: with HTTP auth enabled, tasks are bound to the authenticated principal;
   `tasks/list` is withheld on unauthenticated HTTP (requestors are unidentifiable);
   task ids are cryptographically random
-- Optional `notifications/tasks/status` are emitted on terminal transitions (stdout
-  for stdio, SSE stream for HTTP)
+- Optional `notifications/tasks/status` are emitted on terminal transitions on stdio;
+  over HTTP a background task pushes nothing (poll `tasks/get`)
 
 ### Modern era (SEP-2663, tasks extension)
 
@@ -1181,10 +1236,13 @@ confirming_tool = MCPTool(
         task_detach(ctx)
         resp = task_await_input(ctx, elicit_request("Really delete $(args["filename"])?"))
         # resp is the client's response value ({action, content, ...} for elicitation);
-        # a vector of requests parks them all at once and returns responses in order
-        TextContent(text = "done")
+        # a vector of requests parks them all at once and returns responses in order.
+        # The user may decline or dismiss the question: check before acting
+        get(resp, "action", "") == "accept" || return TextContent(text = "not deleted")
+        # ... delete the file ...
+        TextContent(text = "deleted")
     end,
-    task_support = :optional
+    task_support = :required    # the question needs a client that can answer it
 )
 ```
 
@@ -1529,7 +1587,8 @@ RFC 7662 remote introspection — for opaque tokens that cannot be validated loc
 Requires `OAuthConfig(introspection_endpoint = ...)`.
 
 ```julia
-GitHubOAuthValidator(; cache_ttl_seconds::Int = 300)
+GitHubOAuthValidator(; cache_ttl_seconds::Int = 300,
+    client_id = nothing, client_secret = nothing)      # your GitHub application: only its tokens are accepted
 SimpleTokenValidator()   # also SimpleTokenValidator(::Dict{String,AuthenticatedUser})
 ```
 
@@ -1554,7 +1613,8 @@ create_github_auth(;
     allowed_users::Union{Vector{String},Set{String}} = String[],  # empty = any authenticated user
     required_org::Union{String,Nothing} = nothing,     # require org membership
     cache_ttl_seconds::Int = 300,
-    case_insensitive_allowlist::Bool = true) -> AuthMiddleware
+    case_insensitive_allowlist::Bool = true,
+    client_id = nothing, client_secret = nothing) -> AuthMiddleware   # pass both: see GitHubOAuthValidator
 
 disable_auth() -> AuthMiddleware                       # dev/testing: everything passes as anonymous
 ```
@@ -1746,9 +1806,9 @@ dict = content2dict(embedded)
 
 A context-aware handler reports progress on a long operation with `send_progress`,
 which emits `notifications/progress` on the transport-appropriate channel: stdout
-for stdio; on HTTP, a synchronous handler's notifications ride the calling
-request's own POST SSE stream, while a legacy background-task execution (which has
-no request route) falls back to the standalone GET SSE notification stream.
+for stdio; on HTTP, the calling request's own POST SSE stream, also when it is called
+from a Julia task the handler started. A legacy background-task execution has no
+request stream, so over HTTP it sends none.
 
 ```julia
 send_progress(ctx, progress::Real; total = nothing, message = nothing) -> Bool
@@ -1758,8 +1818,9 @@ send_progress(ctx, progress::Real; total = nothing, message = nothing) -> Bool
 - Send an increasing `progress`; add `total` for a determinate bar and `message` for a
   status line
 - Returns `false` and does nothing when the client sent no `progressToken`, when the
-  server has no transport, or on a detachable modern-era task call (tasks do not carry
-  progress notifications) — so it is always safe to call unconditionally. A `true`
+  server has no transport, on a detachable modern-era task call (tasks do not carry
+  progress notifications), in a legacy background task over HTTP, or over HTTP once the
+  request has been answered — so it is always safe to call unconditionally. A `true`
   return means the notification was handed to the transport, not that the client
   received it (a disconnected HTTP peer drops it silently).
 
@@ -2125,26 +2186,29 @@ calc_tool = MCPTool(
     name = "calculate",
     description = "Safe calculator",
     parameters = [
+        ToolParameter(name = "a", type = "number", description = "First number", required = true),
+        ToolParameter(name = "b", type = "number", description = "Second number", required = true),
         ToolParameter(
-            name = "expr",
+            name = "operation",
             type = "string",
-            description = "Expression to calculate",
+            description = "One of add, subtract, multiply, divide",
             required = true
         )
     ],
     handler = function(params)
-        try
-            result = eval(Meta.parse(params["expr"]))
-            return TextContent(text = "Result: $result")
-        catch e
+        # Look the operation up; never evaluate a client's text as code
+        operations = Dict("add" => +, "subtract" => -, "multiply" => *, "divide" => /)
+        if !haskey(operations, params["operation"])
             return CallToolResult(
                 content = [Dict(
                     "type" => "text",
-                    "text" => "Invalid expression: $(string(e))"
+                    "text" => "Unknown operation: $(params["operation"])"
                 )],
                 is_error = true
             )
         end
+        result = operations[params["operation"]](params["a"], params["b"])
+        return TextContent(text = "Result: $result")
     end
 )
 
@@ -2467,9 +2531,8 @@ Julia uses Just-In-Time compilation, which means:
   Julia task, leaving the loop free for polls, cancels, and other clients
 - **Notifications flow while requests are in flight**: `send_progress` and
   subscription notifications reach the client without waiting for the response.
-  On HTTP, progress rides the calling request's own POST SSE stream when the
-  sender has one (synchronous handlers) and falls back to the standalone GET
-  stream (legacy background-task executions); `subscriptions/listen`
+  On HTTP, progress rides the calling request's own POST SSE stream and no other
+  (a legacy background task sends none); `subscriptions/listen`
   notifications always travel on the listen stream's own captured POST route,
   wherever they originate
 
@@ -2687,7 +2750,10 @@ handler = function(params)
     # Normal processing
 end
 
-# Pattern 2: Let exceptions propagate (caught by framework)
+# Pattern 2: Let exceptions propagate (caught by framework). The client is sent the
+# text of error("..."), ArgumentError and a failed @assert; of any other exception it
+# is sent only the type name, because the exception can hold the server's own values.
+# The full exception goes to the server's log (stderr).
 handler = function(params)
     # This will be caught and converted to error response
     @assert haskey(params, "required") "Missing required parameter"
@@ -2701,7 +2767,8 @@ handler = function(params)
     catch e
         @error "Tool failed" exception=(e, catch_backtrace())
         return CallToolResult(
-            content = [Dict("type" => "text", "text" => "Operation failed: $(string(e))")],
+            # Do not send string(e): an exception can hold keys and connection settings
+            content = [Dict("type" => "text", "text" => "Operation failed")],
             is_error = true
         )
     end

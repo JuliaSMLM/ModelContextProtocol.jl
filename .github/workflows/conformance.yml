@@ -45,9 +45,7 @@ jobs:
         run: |
           julia --project dev/conformance/fixture_server.jl 8791 > fixture.log 2>&1 &
           echo $! > fixture.pid
-          # Case-insensitive: the reliably-flushed readiness line is HTTP.jl's
-          # stderr "Listening on:" (the script's stdout println can lag behind
-          # buffering). Cold-cache CI spends ~2min in JIT before binding, so
+          # The fixture prints and flushes "... listening on ..." once it serves. Cold-cache CI spends ~2min in JIT before binding, so
           # the window is generous.
           for i in $(seq 1 300); do
             grep -qi "listening" fixture.log && break
@@ -110,6 +108,16 @@ jobs:
           run 0 --suite draft --scenario http-custom-header-server-validation
           want_line "Passed: 10/10, 0 failed, 0 warnings" "custom-header validation regressed"
           echo "::endgroup::"
+
+          # Skills extension (SEP-2640). The scenarios are registered as pending
+          # upstream, so the requirement set does not run them yet.
+          for s in "sep-2640-skills-enumeration 32" "sep-2640-skills-manifest 6" "sep-2640-skills-directory 7"; do
+            set -- $s
+            echo "::group::$1"
+            run 0 --scenario "$1"
+            want_line "Passed: $2/$2, 0 failed, 0 warnings" "$1 regressed"
+            echo "::endgroup::"
+          done
 
           exit $fail
 

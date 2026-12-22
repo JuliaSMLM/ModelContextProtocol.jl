@@ -2,13 +2,18 @@
 
 
 """
-    register!(server::Server, component::Union{Tool,Resource,MCPPrompt}) -> Server
+    register!(server::Server, component::Union{Tool,Resource,ResourceTemplate,MCPPrompt,MCPSkill}) -> Server
 
-Register a tool, resource, or prompt with the MCP server.
+Register a tool, resource, resource template, prompt or skill with the MCP server.
+
+A skill is checked again and copied: the server serves its own snapshot, and
+registration either publishes the whole skill or changes nothing. Everything under
+a skill's root URI belongs to that snapshot, so a resource or template there is
+refused (as is a skill whose root already holds one), and skills cannot be nested.
 
 # Arguments
 - `server::Server`: The server to register the component with
-- `component`: The component to register (can be a tool, resource, or prompt)
+- `component`: The component to register
 
 # Returns
 - `Server`: The server instance for method chaining
@@ -24,6 +29,7 @@ function register!(server::Server, tool::Tool)
     # artifacts (advertised schema, validation, enforcement) cannot diverge;
     # direct mutation of server fields bypasses this like any raw mutation.
     if tool isa MCPTool
+        note_component_module!(tool.handler)
         server.tool_header_paths[tool.name] = validate_tool_headers(tool)
         # Same-name re-registration REPLACES the tool: dispatch resolves by
         # first match, so appending would leave the OLD handler active while
@@ -39,18 +45,112 @@ function register!(server::Server, tool::Tool)
 end
 
 function register!(server::Server, resource::Resource)
-    push!(server.resources, resource)
+    hasproperty(resource, :data_provider) && note_component_module!(resource.data_provider)
+    lock(server.skills_lock) do
+        # Everything under a registered skill's root is that skill's snapshot: a
+        # resource there would be readable without being in the skill's manifest
+        if hasproperty(resource, :uri)
+            conflict = skill_space_conflict(skill_catalog(server).skills, string(resource.uri))
+            conflict === nothing || throw(ArgumentError(conflict))
+        end
+        push!(server.resources, resource)
+    end
     server
 end
 
 function register!(server::Server, prompt::MCPPrompt)
+    note_component_module!(prompt.handler)
     push!(server.prompts, prompt)
     server
 end
 
 function register!(server::Server, template::ResourceTemplate)
-    push!(server.resource_templates, template)
+    note_component_module!(template.data_provider)
+    lock(server.skills_lock) do
+        conflict = skill_space_conflict(skill_catalog(server).skills, template.uri_template; template = true)
+        conflict === nothing || throw(ArgumentError(conflict))
+        push!(server.resource_templates, template)
+    end
     server
+end
+
+function register!(server::Server, skill::MCPSkill)
+    # Everything that can fail happens before anything is published: the skill is
+    # checked and copied, and its entry serialized once
+    owned = owned_skill(skill)
+    entry_bytes = sizeof(JSON.json(skill_entry(owned)))
+
+    # Advice about limits some hosts apply, from the catalog as it is now. It is
+    # given before the registration proper, outside the lock: whatever a logger
+    # does with it (raise, or register something itself) happens before anything
+    # is published and cannot lose or half-finish this registration
+    given = skill_registration_advice(skill_catalog(server), owned, entry_bytes)
+    foreach(message -> (@warn message), given)
+
+    late = lock(server.skills_lock) do
+        catalog = skill_catalog(server)
+        any(s -> s.uri == owned.uri, catalog.skills) &&
+            throw(ArgumentError("a skill is already registered at $(owned.uri)"))
+        # Nested skills are not served: an enclosing skill's manifest would have to
+        # list the nested skill's files exactly as the nested skill serves them,
+        # and two independently built snapshots cannot guarantee that
+        for other in catalog.skills
+            (startswith(owned.root, other.root * "/") || startswith(other.root, owned.root * "/")) &&
+                throw(ArgumentError(
+                    "skill $(owned.uri) and the registered skill $(other.uri) are nested; nested skills are not supported"))
+        end
+        # The skill's root must be free: a resource or template already serving a
+        # URI inside it would be readable there without being in the manifest
+        # ...and comparable: a `skill` URI that has no comparison form cannot be
+        # shown to lie outside the skill, so the skill is not served beside it
+        for resource in server.resources
+            hasproperty(resource, :uri) || continue
+            conflict = skill_space_conflict((owned,), string(resource.uri))
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
+        end
+        for template in server.resource_templates
+            conflict = skill_space_conflict((owned,), template.uri_template; template = true)
+            conflict === nothing || throw(ArgumentError("already registered: " * conflict))
+        end
+        files = copy(catalog.files)
+        for f in owned.files
+            files[f.uri] = f
+        end
+        published = SkillCatalog(MCPSkill[catalog.skills..., owned], files,
+                                 catalog.listing_bytes + entry_bytes)
+
+        # The extension depends on Resources: a server declaring it must declare
+        # the resources capability too. That follows from the catalog (see
+        # `server_capabilities`), so this one assignment publishes the skill and
+        # the capability together and the configuration is left as it was
+        @atomic server.skill_catalog = published
+        # Advice that only became true because another registration got in
+        # between (two that cross a limit together)
+        setdiff(skill_registration_advice(catalog, owned, entry_bytes), given)
+    end
+    # The skill is registered by now: a logger that fails here must not make a
+    # finished registration look failed
+    for message in late
+        try
+            @warn message
+        catch
+        end
+    end
+    server
+end
+
+# What a registration should tell the author about limits some hosts apply, given
+# the catalog the skill is added to
+function skill_registration_advice(catalog::SkillCatalog, skill::MCPSkill,
+                                   entry_bytes::Int)::Vector{String}
+    advice = String[]
+    any(s -> s.name == skill.name && s.uri != skill.uri, catalog.skills) && push!(advice,
+        "Two registered skills are named '$(skill.name)'; hosts must tell them apart by their paths")
+    length(catalog.skills) >= SKILLS_PER_SERVER_SOFT_MAX && push!(advice,
+        "More than $SKILLS_PER_SERVER_SOFT_MAX skills are registered; some hosts show only the first $SKILLS_PER_SERVER_SOFT_MAX")
+    catalog.listing_bytes + entry_bytes > SKILLS_LISTING_SOFT_MAX_BYTES && push!(advice,
+        "The skill listing is over 512 KiB in total; some hosts keep only the skills that fit in that budget")
+    advice
 end
 
 """
@@ -76,7 +176,7 @@ function process_message(server::Server, state::ServerState, message::String;
     catch e
         error_info = ErrorInfo(
             code = ErrorCodes.PARSE_ERROR,
-            message = "Failed to parse message: $(e)"
+            message = failure_message("Failed to parse message", e)
         )
         # Log the error
         @error "JSON-RPC error" error_code=ErrorCodes.PARSE_ERROR error_message=error_info.message
@@ -96,7 +196,8 @@ function process_message(server::Server, state::ServerState, message::String;
     # requests) may deliver log records to the client again. Modern requests keep
     # the suppression the loop armed; handle_modern_request re-asserts it for
     # callers that don't go through the loop.
-    if !(parsed isa JSONRPCRequest && parsed.meta.protocol_version !== nothing)
+    if !(parsed isa JSONRPCRequest &&
+         (parsed.meta.protocol_version !== nothing || parsed.meta.has_protocol_version))
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
 
@@ -105,8 +206,10 @@ function process_message(server::Server, state::ServerState, message::String;
             # Handle request. A nothing response means the handler deferred it
             # (e.g. a blocking tasks/result) — a background task will deliver the
             # response via deliver_response when ready, so the loop sends nothing.
-            response = handle_request(server, state, parsed; authenticated_user=authenticated_user,
+            handle() = handle_request(server, state, parsed; authenticated_user=authenticated_user,
                                       param_headers=param_headers)
+            response = parsed.meta.protocol_version !== nothing || parsed.meta.has_protocol_version ?
+                handle() : with_legacy_request_logs(handle, server, state)
             return isnothing(response) ? nothing : serialize_message(response)
         elseif parsed isa JSONRPCNotification
             handle_notification(RequestContext(server=server, state=state, authenticated_user=authenticated_user), parsed)
@@ -117,7 +220,7 @@ function process_message(server::Server, state::ServerState, message::String;
         if parsed isa JSONRPCRequest
             error_info = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Internal server error: $(e)"
+                message = failure_message("Internal server error", e)
             )
             # Log the error
             @error "JSON-RPC error" error_code=ErrorCodes.INTERNAL_ERROR error_message=error_info.message
@@ -215,13 +318,17 @@ function run_server_loop(server::Server, state::ServerState)
             task_local_storage(:mcp_suppress_log_notifications, true)
             task_local_storage(:mcp_notification_route, notification_route(transport))
             try
+                # Over HTTP each client that initialized has its own session
+                session_state = request_session_state(transport, state)
+                task_local_storage(:mcp_session_state, session_state)
                 @debug "Processing message" raw=message
-                response = process_message(server, state, message; authenticated_user=pending_auth_context(transport),
+                response = process_message(server, session_state, message; authenticated_user=pending_auth_context(transport),
                                            param_headers=pending_param_headers(transport))
 
                 # Keep the transport's advertised version in sync with the negotiated one
                 # (set by handle_initialize) so e.g. HTTP response headers echo it
-                isnothing(state.protocol_version) || set_negotiated_version!(transport, state.protocol_version)
+                isnothing(session_state.protocol_version) ||
+                    set_negotiated_version!(transport, session_state.protocol_version)
 
                 if !isnothing(response)
                     @debug "Sending response" response=response
@@ -229,6 +336,7 @@ function run_server_loop(server::Server, state::ServerState)
                 end
             finally
                 task_local_storage(:mcp_notification_route, nothing)
+                task_local_storage(:mcp_session_state, nothing)
             end
         catch e
             if e isa InterruptException
@@ -246,7 +354,7 @@ function run_server_loop(server::Server, state::ServerState)
                 error_info = get(error_templates, ErrorCodes.INTERNAL_ERROR, 
                     ErrorInfo(
                         code = ErrorCodes.INTERNAL_ERROR,
-                        message = "Internal server error: $(e)"
+                        message = failure_message("Internal server error", e)
                     )
                 )
                 
@@ -262,6 +370,64 @@ function run_server_loop(server::Server, state::ServerState)
     end
     
     @debug "Server loop ended"
+end
+
+"""
+    warn_unenforced_scopes(server::Server) -> Nothing
+
+Warn about tools that declare `required_scopes` on an HTTP transport that checks no
+token, saying what happens to calls to them: with no `auth` the scopes are not checked
+and the tools run for every caller; with `disable_auth()` every caller is anonymous and
+holds no scopes, so the tools are refused. Called once by `start!`.
+
+# Arguments
+- `server::Server`: The server about to start
+
+# Returns
+- `Nothing`
+"""
+function warn_unenforced_scopes(server::Server)::Nothing
+    transport = server.transport
+    (transport isa HttpTransport && !is_auth_enabled(transport)) || return nothing
+    names = [tool.name for tool in server.tools if !isempty(tool.required_scopes)]
+    isempty(names) && return nothing
+    if transport.auth === nothing
+        @warn "Tools declare required_scopes, but this HTTP transport has no auth: the scopes are not checked and these tools run for every caller" tools=join(names, ", ")
+    else
+        @warn "Tools declare required_scopes, but auth is switched off (disable_auth()): every caller is anonymous and holds no scopes, so calls to these tools are refused" tools=join(names, ", ")
+    end
+    nothing
+end
+
+"""
+    reserve_stdout(transport) -> Function
+
+Keep standard output for the protocol while a stdio server runs. The transport goes on
+writing to the stream it holds; whatever else prints (a tool's `println`, a library, a
+subprocess) reaches standard error instead of landing between two messages.
+
+# Arguments
+- `transport`: The transport the server is about to use
+
+# Returns
+- `Function`: Call it without arguments to give standard output back. It does nothing
+  when the transport does not write to the process's standard output
+"""
+reserve_stdout(::Any) = () -> nothing
+
+function reserve_stdout(transport::StdioTransport)
+    before = Base.stdout
+    # With --color, NO_COLOR and the like, Julia wraps the stream in an IOContext
+    out = before isa IOContext ? before.io : before
+    (transport.output === before && out isa Union{Base.LibuvStream,IOStream}) || return () -> nothing
+    # `out` keeps a descriptor of its own, so it still reaches the client afterwards
+    redirect_stdout(Base.stderr isa IOContext ? Base.stderr.io : Base.stderr)
+    function ()
+        # What C code printed waits in C's own buffer: it must not come out afterwards
+        Base.Libc.flush_cstdio()
+        redirect_stdout(before)
+        nothing
+    end
 end
 
 """
@@ -307,17 +473,25 @@ function start!(server::Server; transport::Union{Transport,Nothing}=nothing)::No
     global_logger(logger)
 
     @info "Starting MCP server: $(server.config.name)"
+    warn_unenforced_scopes(server)
 
     task_queue = nothing
+    restore_stdout = () -> nothing
     try
         server.active = true
+        # On stdio, standard output carries the protocol and nothing else may be written there
+        restore_stdout = reserve_stdout(server.transport)
         # A restart after stop! (or a previous loop exit) needs a fresh
         # notifications/tasks dispatcher — its queue was closed on shutdown.
         # THIS run's queue is captured locally: the finally must close its own
         # generation only, never a fresh queue an overlapping restart installed.
         ensure_task_notifications!(server)
         task_queue = server.task_notification_queue
-        run_server_loop(server, state)
+        # The loop runs in the newest world: a component loaded from a file while
+        # the function that calls start! was already running (auto_register_dir,
+        # or any include or eval) defines its handler in a world newer than that
+        # function's, and called from the older world it is a MethodError
+        Base.invokelatest(run_server_loop, server, state)
     catch e
         server.active = false
         @error "Server error" exception=e
@@ -345,7 +519,11 @@ function start!(server::Server; transport::Union{Transport,Nothing}=nothing)::No
         # overlapping stop!/start! may already run a fresh queue, which this
         # run's teardown must not touch.
         task_queue === nothing || Base.close(task_queue)
-        close(server.transport)
+        try
+            close(server.transport)
+        finally
+            restore_stdout()
+        end
         @info "Server stopped"
     end
 
@@ -364,19 +542,17 @@ blocks in `readline`, so `stop!` only takes effect when the next message — or 
 arrives; the normal stdio lifecycle ends via stdin EOF, which runs the same
 graceful-closure path.
 
+Stopping a server that is not running does nothing, so a shutdown path may call
+`stop!` without asking first, and more than once.
+
 # Arguments
 - `server::Server`: The server instance to stop
 
 # Returns
 - `Nothing`: The function returns after setting the server to inactive
-
-# Throws
-- `ServerError`: If the server is not currently running
 """
 function stop!(server::Server)
-    if !server.active
-        throw(ServerError("Server not running"))
-    end
+    server.active || return nothing
 
     server.active = false
     # End the notifications/tasks dispatcher (its FIFO drains, then the consumer

@@ -65,6 +65,14 @@ function mcp_level_to_julia(level::String)::LogLevel
 end
 
 """
+    julia_level_to_mcp(level::LogLevel) -> String
+
+Name the MCP log level of a Julia `LogLevel`.
+"""
+julia_level_to_mcp(level::LogLevel)::String =
+    level >= Error ? "error" : level >= Warn ? "warning" : level >= Info ? "info" : "debug"
+
+"""
     mcp_level_severity(level::String) -> Int
 
 The RFC-5424 severity rank of an MCP log level (1 = debug, lowest … 8 = emergency,
@@ -87,6 +95,93 @@ end
 # EOF at error level — transport-internal teardown noise, not an application log.
 _http_internal_record(_module) =
     _module !== nothing && nameof(Base.moduleroot(_module)) === :HTTP
+
+"""
+    COMPONENT_MODULES
+
+The top-level modules that registered components' functions come from: the server
+author's own code, as opposed to the libraries it uses. Filled by `register!` and the
+`Server` constructor, read by [`client_may_see`](@ref).
+"""
+const COMPONENT_MODULES = Set{Module}()
+const COMPONENT_MODULES_LOCK = ReentrantLock()
+
+"""
+    note_component_module!(f) -> Nothing
+
+Record the top-level module of a component's function in [`COMPONENT_MODULES`](@ref).
+
+# Arguments
+- `f`: The function (a tool handler, a data provider), or `nothing`
+"""
+function note_component_module!(f)
+    f isa Function || return nothing
+    root = Base.moduleroot(parentmodule(typeof(f)))
+    lock(() -> push!(COMPONENT_MODULES, root), COMPONENT_MODULES_LOCK)
+    nothing
+end
+
+# The message of the record this package writes for every request it answered
+const REQUEST_LOG_MESSAGE = "request completed"
+
+"""
+    client_value(value) -> Any
+
+A value attached to a log record, as a client is shown it. An exception can hold the
+server's own values, so it becomes its type's name, with its text only when that was
+written to be read (see `AuthoredError`). The same holds inside the forms Julia code logs
+one in: `(exception, backtrace)` and the stack of `current_exceptions()`. A value of a type
+with a StructTypes mapping is shown in its mapped form, so a field the type excludes is not.
+
+# Arguments
+- `value`: The value, or the message itself
+
+# Returns
+- `Any`: What to write in its place; `value` when it holds neither
+"""
+function client_value(value)
+    try
+        shown, found = mapped_wire_value(value, true)
+        found ? JSON.json(shown) : value
+    catch
+        # The mapping, or its result, cannot be written: nothing of the value is shown
+        string(nameof(typeof(value)))
+    end
+end
+client_value(e::Exception) = e isa AuthoredError ? log_value_string(e) : string(nameof(typeof(e)))
+# What was thrown comes first, and need not be an Exception
+client_value(t::Tuple{Any,Union{Vector{<:Union{Ptr{Nothing},Base.InterpreterIP}},Vector{Base.StackTraces.StackFrame}}}) =
+    t[1] isa Exception ? client_value(t[1]) : string(nameof(typeof(t[1])))
+client_value(t::Tuple) = any(v -> v isa Exception, t) ? map(client_value, t) : @invoke client_value(t::Any)
+client_value(s::Base.ExceptionStack) = join((client_value((x.exception, x.backtrace)) for x in s), ", caused by ")
+client_value(v::AbstractVector) = any(x -> x isa Exception, v) ? Any[client_value(x) for x in v] : @invoke client_value(v::Any)
+
+"""
+    client_may_see(level, message, _module) -> Bool
+
+Whether a log record may be sent to a client. Two kinds stay on the operator's stream:
+
+- a record of this package, other than its request log: these are about the server (the
+  address of an identity service, a failed handler), not about the client's request;
+- a record below `Info` from a library. A client chooses the level, so without this it
+  could switch on the debug output of every package the server loads. The author's own
+  code (`Main` and the modules registered components come from) is not affected.
+
+# Arguments
+- `level`: The record's `LogLevel`
+- `message`: Its message
+- `_module`: The module that logged it
+
+# Returns
+- `Bool`: `false` when the record must not reach a client
+"""
+function client_may_see(level, message, _module)::Bool
+    root = _module isa Module ? Base.moduleroot(_module) : nothing
+    own = Base.moduleroot(@__MODULE__)
+    root === own && return message == REQUEST_LOG_MESSAGE
+    (level >= Info || root === Main) && return true
+    lock(() -> root in COMPONENT_MODULES, COMPONENT_MODULES_LOCK)
+end
 
 """
     MCPLogger(stream::IO=stderr, level::LogLevel=Info) -> MCPLogger
@@ -116,6 +211,31 @@ Logging.min_enabled_level(logger::MCPLogger) = logger.min_level
 Logging.catch_exceptions(logger::MCPLogger) = false
 
 """
+    log_value_string(value) -> String
+
+Write a value attached to a log record as text, whatever the value is.
+
+# Arguments
+- `value`: The value, such as the exception in `@error "..." exception=e`
+
+# Returns
+- `String`: `string(value)`; when that throws (an exception whose `show` throws), the
+  name of its type. Logging a caught exception must never throw out of the `catch`
+  block that logs it
+"""
+function log_value_string(value)::String
+    try
+        string(value)
+    catch
+        try
+            string("<", typeof(value), ">")
+        catch
+            "<a value that cannot be shown>"
+        end
+    end
+end
+
+"""
     format_log_notification(level, message, _module, filepath, line; kwargs...) -> (String, String)
 
 Build the wire form of a log record as an MCP `notifications/message`.
@@ -132,15 +252,7 @@ Build the wire form of a log record as an MCP `notifications/message`.
 - `Tuple{String,String}`: The MCP level name and the serialized JSON-RPC notification
 """
 function format_log_notification(level, message, _module, filepath, line; kwargs...)
-    mcp_level = if level >= Error
-        "error"
-    elseif level >= Warn
-        "warning"
-    elseif level >= Info
-        "info"
-    else
-        "debug"
-    end
+    mcp_level = julia_level_to_mcp(level)
 
     log_message = LittleDict{String,Any}(
         "jsonrpc" => "2.0",
@@ -159,13 +271,18 @@ function format_log_notification(level, message, _module, filepath, line; kwargs
         )
     )
     if !isempty(kwargs)
-        log_message["params"]["data"]["metadata"]["context"] = Dict(string(k) => string(v) for (k,v) in kwargs)
+        log_message["params"]["data"]["metadata"]["context"] = Dict(string(k) => log_value_string(v) for (k,v) in kwargs)
     end
 
     buf = IOBuffer()
     JSON.json(buf, log_message)
-    (mcp_level, String(take!(buf)))
+    (mcp_level, valid_utf8(String(take!(buf))))
 end
+
+# The same record as a client is sent it (see `client_value`)
+client_log_notification(level, message, _module, filepath, line, kwargs) =
+    format_log_notification(level, client_value(message), _module, filepath, line;
+                            (k => client_value(v) for (k, v) in pairs(kwargs))...)
 
 """
     Logging.handle_message(logger::MCPLogger, level, message, _module, group, id, filepath, line; kwargs...) -> Nothing
@@ -206,8 +323,6 @@ function Logging.handle_message(logger::MCPLogger, level, message, _module, grou
     task_local_storage(:mcp_logger_reentry, true)
     try
 
-    _, serialized = format_log_notification(level, message, _module, filepath, line; kwargs...)
-
     # Deliver to the client as a notifications/message over the transport once the
     # LEGACY session is initialized (recursion from the send path is handled by the
     # entry guard above). Modern-era (2026-07-28+) requests never deliver through
@@ -215,10 +330,14 @@ function Logging.handle_message(logger::MCPLogger, level, message, _module, grou
     # per-request logLevel opt-in is served by a `ModernRequestLogger` scope (which
     # child tasks inherit) instead of this logger's ambient gates.
     t = logger.transport
+    session = get(task_local_storage(), :mcp_session_state, nothing)
     if t !== nothing && logger.transport_active[] && is_connected(t) &&
+       (session === nothing ? ambient_delivery(t) :
+        level >= something(session.log_level, Info)) &&
+       client_may_see(level, message, _module) &&
        !get(task_local_storage(), :mcp_suppress_log_notifications, false)
         try
-            send_notification(t, serialized)
+            send_notification(t, client_log_notification(level, message, _module, filepath, line, kwargs)[2])
             return nothing
         catch
             # Transport delivery failed; fall through to the fallback stream
@@ -226,7 +345,7 @@ function Logging.handle_message(logger::MCPLogger, level, message, _module, grou
     end
 
     # Fallback: write to the configured stream (stderr by default)
-    println(logger.stream, serialized)
+    println(logger.stream, format_log_notification(level, message, _module, filepath, line; kwargs...)[2])
     Base.flush(logger.stream)
 
     finally
@@ -260,6 +379,9 @@ final response is on its way) or the response channel is gone — late records a
 dropped, not diverted. Undelivered records fall back to the operator's
 `inner.stream` under `inner`'s own `min_level`, so a `debug` opt-in below the
 operator's level never spams stderr.
+
+A legacy background task over HTTP runs under the wire-silent form too
+(`with_background_task_logs`): it has no request stream to send its records on.
 
 # Fields
 - `inner::MCPLogger`: The server's installed logger (fallback stream + operator level)
@@ -333,10 +455,8 @@ function Logging.handle_message(logger::ModernRequestLogger, level, message, _mo
     task_local_storage(:mcp_logger_reentry, true)
     try
 
-    mcp_level, serialized = format_log_notification(level, message, _module, filepath, line; kwargs...)
-
-    if logger.level !== nothing &&
-       mcp_level_severity(mcp_level) >= mcp_level_severity(logger.level)
+    if logger.level !== nothing && client_may_see(level, message, _module) &&
+       mcp_level_severity(julia_level_to_mcp(level)) >= mcp_level_severity(logger.level)
         # The lock pairs the closed check with the delivery: close_scope! (taken
         # under the same lock) either waits for this delivery to finish or is
         # already visible here, so a record can never trail the final response.
@@ -344,6 +464,7 @@ function Logging.handle_message(logger::ModernRequestLogger, level, message, _mo
         # disconnected / response already completed on HTTP) or its backlog is
         # full — drop to the fallback stream, never divert to another stream.
         delivered = try
+            _, serialized = client_log_notification(level, message, _module, filepath, line, kwargs)
             lock(logger.lk) do
                 !logger.closed[] &&
                     deliver_log_notification(logger.transport, logger.route, serialized)
@@ -357,7 +478,7 @@ function Logging.handle_message(logger::ModernRequestLogger, level, message, _mo
     # Operator fallback under the INSTALLED level: records that exist only because
     # the opt-in lowered the effective enablement stay off the operator's stream
     if level >= logger.inner.min_level
-        println(logger.inner.stream, serialized)
+        println(logger.inner.stream, format_log_notification(level, message, _module, filepath, line; kwargs...)[2])
         Base.flush(logger.inner.stream)
     end
 

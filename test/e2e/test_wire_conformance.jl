@@ -405,6 +405,7 @@ end
             Base.flush(proc)  # Base-qualified: the package exports flush(::Transport)
             while true
                 line = readline(proc)
+                isempty(line) && eof(proc) && error("the server exited before it answered request $id")
                 startswith(line, "{") || continue
                 msg = JSON.parse(line)
                 haskey(msg, :id) && msg.id == id && return msg

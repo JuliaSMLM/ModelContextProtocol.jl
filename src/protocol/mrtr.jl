@@ -80,16 +80,35 @@ struct InputRequest
 end
 
 # The wire type of a form's requestedSchema is an object schema: its type is
-# "object" and its properties, when given, are a dictionary. Keys may be Strings
+# "object" and its properties, when given, are an object. Keys may be Strings
 # or Symbols here (a frozen snapshot has Strings only)
 function _valid_form_schema(schema)::Bool
-    schema isa AbstractDict || return false
+    schema === nothing && return false
+    # A schema written as something other than a dictionary (a NamedTuple, a
+    # caller's own struct) is judged by the JSON object it is sent as
+    if !(schema isa AbstractDict)
+        schema = _json_form(schema, "requestedSchema")
+        schema isa AbstractDict || return false
+    end
     field(name) = haskey(schema, name) ? schema[name] : get(schema, Symbol(name), nothing)
     kind = field("type")
     (kind isa Union{AbstractString,Symbol} && string(kind) == "object") || return false
-    # absent is allowed; present, it is a dictionary (an explicit null is not)
+    # absent is allowed; present, it is sent as an object (an explicit null is not)
     (haskey(schema, "properties") || haskey(schema, :properties)) || return true
-    field("properties") isa Union{AbstractDict,NamedTuple}
+    properties = field("properties")
+    properties isa Union{AbstractDict,NamedTuple} ||
+        _json_form(properties, "requestedSchema.properties") isa AbstractDict
+end
+
+# What a value is on the wire: its JSON text, parsed. A value that cannot be
+# written is an error that says so, not a schema of the wrong shape
+function _json_form(value, name::String)
+    json = try
+        wire_json(value)
+    catch
+        throw(ArgumentError("`$name` holds a value that cannot be written as JSON (a $(nameof(typeof(value))))"))
+    end
+    JSON.parse(json)
 end
 
 # The request's own copy of its top-level params, with String keys: what the
@@ -133,7 +152,7 @@ Form mode passes the answer through the client, so it MUST NOT ask for secrets
 - `InputRequest`: The request for an `InputRequired` return
 """
 function elicit_request(message::AbstractString; requested_schema=nothing, _meta=nothing)::InputRequest
-    message = String(message)
+    message = wire_text(message)
     schema = requested_schema === nothing ?
         LittleDict{String,Any}("type" => "object", "properties" => LittleDict{String,Any}()) :
         requested_schema
@@ -458,9 +477,8 @@ end
     canonicalize_json(x) -> Any
 
 Rebuild a JSON value with all object keys sorted (recursively), producing a serialization-stable structure for digesting.
-Numbers are put in one canonical form per value, as JSON3 parsed them: an integral number in the `Int64` range becomes that integer and any other number a `Float64`.
-A client that re-serializes `42.0` as `42` on a retry therefore resumes, as it did on main.
-Other non-container values pass through.
+Other values pass through: `plain_json` has put the numbers of a parsed message in one form,
+so a client that writes `42.0` as `42` on a retry sends the same request.
 
 # Arguments
 - `x`: Any parsed JSON value
@@ -472,37 +490,16 @@ function canonicalize_json(x)
     if x isa AbstractDict
         prs = Tuple{String,Any}[(String(k), v) for (k, v) in pairs(x)]
         sort!(prs, by = first)
-        d = LittleDict{String,Any}()
+        d = OrderedDict{String,Any}()
         for (k, v) in prs
             d[k] = canonicalize_json(v)
         end
         d
     elseif x isa AbstractVector
         Any[canonicalize_json(v) for v in x]
-    elseif x isa Number && !(x isa Bool)
-        canonical_json_number(x)
     else
         x
     end
-end
-
-"""
-    canonical_json_number(x::Number) -> Union{Int64,Float64}
-
-The canonical form of a JSON number for digesting, matching JSON3's parse: an integral value in the `Int64` range is that integer, whatever its spelling (`42`, `42.0`, `4.2e1`), and any other value, including an integer beyond `Int64`, is a `Float64`.
-
-# Arguments
-- `x::Number`: A parsed JSON number
-
-# Returns
-- `Union{Int64,Float64}`: The canonical value
-"""
-function canonical_json_number(x::Number)::Union{Int64,Float64}
-    if x isa Integer
-        return typemin(Int64) <= x <= typemax(Int64) ? Int64(x) : Float64(x)
-    end
-    f = Float64(x)
-    return (isfinite(f) && isinteger(f) && -2.0^63 <= f < 2.0^63) ? Int64(f) : f
 end
 
 """
@@ -590,7 +587,7 @@ function issue_request_state(server::Server, method::String, params_digest,
     # must fail as "unsupported version", not as a confusing principal
     # mismatch, and mixed-version replica fleets sharing a key must drain
     # in-flight exchanges (<= the state TTL) across such an upgrade.
-    payload = JSON.json(LittleDict{String,Any}(
+    payload = wire_json(LittleDict{String,Any}(
         "v" => 2,
         "iat" => round(Int, time()),
         "ttl" => MRTR_STATE_TTL_SECS,
@@ -636,10 +633,11 @@ function verify_request_state(server::Server, token::AbstractString, method::Str
     _ct_eq(mac, hmac_sha256(server.mrtr_state_key, payload_json)) ||
         return (false, "signature mismatch")
     payload = try
-        JSON.parse(payload_json)
+        plain_json(JSON.parse(payload_json))
     catch
         return (false, "malformed token")
     end
+    payload isa JSON.Object || return (false, "malformed token")
     get(payload, :v, nothing) == 2 || return (false, "unsupported version")
     iat = get(payload, :iat, nothing)
     ttl = get(payload, :ttl, nothing)

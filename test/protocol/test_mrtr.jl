@@ -449,7 +449,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
             @test JSON.json(freeze(content)) == JSON.json(ModelContextProtocol.content2dict(content))
         end
         # what a content value holds is checked like anything else in a request
-        for bad in (r"x", Ref(1), Inf)
+        for bad in (Inf, identity)
             @test_throws ArgumentError freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => bad)))
         end
         @test freeze(TextContent(text = "t", _meta = Dict{String,Any}("k" => big(10)^30)))["_meta"]["k"] == big(10)^30
@@ -693,12 +693,19 @@ end
     @test retry(3, 43)["error"]["code"] == -32602
     @test retry(4, 42.5)["error"]["code"] == -32602
 
-    digest = ModelContextProtocol.canonical_json_digest
-    @test digest(Dict("n" => 42.0)) == digest(Dict("n" => 42)) == digest(Dict("n" => 4.2e1))
-    @test digest(Dict("n" => 42.5)) != digest(Dict("n" => 42))
-    @test digest(Dict("n" => [1.0, Dict("m" => 2.0)])) == digest(Dict("n" => [1, Dict("m" => 2)]))
-    # Beyond Int64 both spellings are Float64, as JSON3 read them
-    @test digest(Dict("n" => 1e20)) == digest(Dict("n" => Int128(10)^20))
+    # Of the parsed text, as a message's parameters are
+    digest(text) = ModelContextProtocol.canonical_json_digest(ModelContextProtocol.plain_json(JSON.parse(text)))
+    @test digest("""{"n":42.0}""") == digest("""{"n":42}""") == digest("""{"n":4.2e1}""")
+    @test digest("""{"n":42.5}""") != digest("""{"n":42}""")
+    @test digest("""{"n":[1.0,{"m":2.0}]}""") == digest("""{"n":[1,{"m":2}]}""")
+    # Beyond Int64 both spellings are a Float64
+    @test digest("""{"n":1e20}""") == digest("""{"n":100000000000000000000}""")
     # A boolean is not a number
-    @test digest(Dict("n" => true)) != digest(Dict("n" => 1))
+    @test digest("""{"n":true}""") != digest("""{"n":1}""")
+    # What 0.7.3 signed is accepted: these are its digests
+    sha(text) = bytes2hex(sha256(text))
+    @test digest("""{"b":[1.5,2],"a":{"z":1,"y":-0.0}}""") == sha("""{"a":{"y":0,"z":1},"b":[1.5,2.0]}""")
+    @test digest("""{"x":[2,1.5]}""") == sha("""{"x":[2,1.5]}""")
+    @test digest("""{"x":[1.5,null,2]}""") == sha("""{"x":[1.5,null,2.0]}""")
+    @test digest("""{"x":[9223372036854775808,1]}""") == sha("""{"x":[9.223372036854776e18,1.0]}""")
 end

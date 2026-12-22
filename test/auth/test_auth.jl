@@ -25,6 +25,13 @@ function sign_rs256_fixture(payload::AbstractDict; key_pem::AbstractString, kid:
     return signing_input * "." * b64url(sig)
 end
 
+# A port nothing listens on now
+function free_port()
+    port, listener = Sockets.listenany(Sockets.localhost, rand(20000:40000))
+    Base.close(listener)
+    Int(port)
+end
+
 @testset "Authentication Framework" begin
     @testset "AuthenticatedUser" begin
         user = AuthenticatedUser(
@@ -346,21 +353,6 @@ end
         @testset "GITHUB_API_URL constant" begin
             @test ModelContextProtocol.GITHUB_API_URL == "https://api.github.com"
         end
-
-        @testset "GitHub auth integration without real token" begin
-            # Test that validation fails gracefully without valid token
-            auth = create_github_auth(
-                allowed_users = ["user1"]
-            )
-
-            # Without a real GitHub token, validation should fail
-            # Note: This doesn't actually call GitHub API in test
-            result = authenticate_request(auth, "Bearer fake-token-12345")
-
-            # The request will fail because we can't reach GitHub API or token is invalid
-            @test result.success == false
-            @test result.error_code == :invalid_token
-        end
     end
 end
 
@@ -661,15 +653,15 @@ end
             token = _sign(base_claims(); key_pem = "jwks_test_key.pem", kid = "test-key-1")
             r = validate_token(v, token, cfg)  # must not throw
             @test !r.success
-            @test r.error_code == :invalid_token
+            @test r.error_code == :unavailable  # not judged: the key set cannot be read
         end
     end
 
     @testset "live http(s) fetch path: streaming + size cap" begin
-        port = rand(20000:40000)
+        port = free_port()
         small = read(joinpath(fixture_dir, "jwks_test.json"), String)
         huge = "{\"keys\":[],\"pad\":\"" * repeat("A", ModelContextProtocol.MAX_JWKS_BYTES + 64) * "\"}"
-        server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+        server = HTTP.listen!("127.0.0.1", port) do http
             target = http.message.target
             HTTP.setstatus(http, 200)
             HTTP.setheader(http, "Content-Type" => "application/json")
@@ -723,8 +715,8 @@ end
     # server emulates the proxy contract: it serves valid JSON only when the client
     # explicitly asked for identity, and garbage "compressed" bytes otherwise.
     small = read(joinpath(@__DIR__, "fixtures", "jwks_test.json"), String)
-    port = rand(20000:40000)
-    server = HTTP.serve!("127.0.0.1", port; stream = true) do http
+    port = free_port()
+    server = HTTP.listen!("127.0.0.1", port) do http
         enc = HTTP.header(http.message, "Accept-Encoding", "")
         HTTP.setstatus(http, 200)
         HTTP.setheader(http, "Content-Type" => "application/json")

@@ -134,7 +134,8 @@ _ext_tools() = [
         w = lock(store.lock) do
             ModelContextProtocol.ext_task_wire(ext; detailed=true)
         end
-        @test w["ttlMs"] == store.default_ttl_ms && w["pollIntervalMs"] == store.poll_interval_ms
+        # The ttl counts from creation, so finishing adds the time the task ran
+        @test w["ttlMs"] >= store.default_ttl_ms && w["pollIntervalMs"] == store.poll_interval_ms
         @test !haskey(w, "ttl") && !haskey(w, "pollInterval")
         @test w["result"]["isError"] == true
         @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", w["createdAt"])
@@ -822,9 +823,10 @@ _ext_tools() = [
         @test _ext_wait_for(() -> unblocked[])
         @test saw_client_cancel[] == false
 
-        # The failed record is terminal AND expired, so post-expiry polls observe
-        # task-not-found — the same as any expired task
-        @test _ext_get(server, state, tid)["error"]["code"] == -32602
+        # A client that comes back late learns that the task failed, for the granted
+        # time; after that it is gone like any expired task
+        @test _ext_get(server, state, tid)["result"]["status"] == "failed"
+        @test _ext_wait_for(() -> haskey(_ext_get(server, state, tid), "error"))
     end
 
     @testset "frozen params preserve numeric fidelity (Codex r2 W2)" begin
@@ -860,23 +862,31 @@ _ext_tools() = [
         Base.GMP.MPZ.add!(bn, big(1))  # in-place: the caller's bn is now 8
         @test r4.params["n"] == 7
 
-        # Everything outside the closed plain-JSON set refuses with a clear error —
-        # including JSON-serializable values that deepcopy passes through by
-        # identity (Regex) or that wrap arbitrary mutable state (Ref, functions),
-        # at any nesting depth
-        for bad in (identity, Ref(1), r"safe", Dict{String,Any}("nested" => Ref(1)))
+        # A function has no JSON form and is refused, at any nesting depth
+        for bad in (identity, Dict{String,Any}("nested" => identity))
             @test_throws ArgumentError ModelContextProtocol._frozen_input_request(
                 sampling_request(Dict{String,Any}("v" => bad)))
         end
+        # A value that wraps mutable state (a Ref) is taken as the JSON text it is
+        # written as when the request is fixed: changing it afterwards changes nothing
+        cell = Ref(1)
+        r5 = ModelContextProtocol._frozen_input_request(
+            sampling_request(Dict{String,Any}("v" => cell, "nested" => Dict{String,Any}("c" => cell))))
+        before = JSON.json(r5.params)
+        cell[] = 2
+        @test JSON.json(r5.params) == before
+        @test occursin("\"x\":1", before) && !occursin("\"x\":2", before)
 
-        # Numbers are EXACT concrete types only, and floats must be finite: a
-        # custom Real (even isbits) can serialize differently on every poll, and
-        # NaN/Inf would register a request no tasks/get can ever serialize
+        # The plain integer types are kept exactly, and floats must be finite:
+        # NaN/Inf would register a request no tasks/get can ever serialize. A
+        # number of any other type is written once, as JSON.jl writes it, or
+        # refused when JSON.jl cannot write it
         @test ModelContextProtocol._frozen_json(Int128(2)^100) == Int128(2)^100
-        for bad in (NaN, Inf, -Inf, Float32(NaN), big(NaN), _ExtWeirdReal(), 3//4)
+        for bad in (NaN, Inf, -Inf, Float32(NaN), big(NaN), _ExtWeirdReal())
             @test_throws ArgumentError ModelContextProtocol._frozen_input_request(
                 sampling_request(Dict{String,Any}("v" => bad)))
         end
+        @test JSON.json(ModelContextProtocol._frozen_json(3//4)) == JSON.json(3//4)
 
         # Non-String strings are snapshotted through our own buffer — a custom
         # subtype's String() (which could return a byte-aliased String) is never

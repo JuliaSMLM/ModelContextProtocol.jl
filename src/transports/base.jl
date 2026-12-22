@@ -20,6 +20,12 @@ struct TransportError <: Exception
     message::String
 end
 
+# The transport verbs are methods of the standard functions, not functions of this
+# package with the same names: `connect` is exported, and a second function called
+# `connect` would make the name ambiguous in a program that also loads Sockets
+import Base: close, flush
+import Sockets: connect
+
 # Required interface methods that must be implemented by concrete transports
 
 """
@@ -146,13 +152,13 @@ end
 """
     deliver_log_notification(transport::Transport, route::Any, message::String) -> Bool
 
-Deliver a request-scoped log notification (`ModernRequestLogger`) on a request's
-response route. Distinct from `deliver_notification` because the failure policy
+Deliver a request-scoped notification, a log record (`ModernRequestLogger`) or a
+progress message (`send_progress`), on a request's response route. Distinct from `deliver_notification` because the failure policy
 differs: a `subscriptions/listen` stream that cannot keep up is load-shed by
 CLOSING it, but a request's response channel must never be closed under log
 pressure — the final response still has to travel it. Implementations drop the
-record (returning `false`, which sends it to the logger's fallback stream) rather
-than sacrifice the channel.
+message (returning `false`, which sends a log record to the logger's fallback
+stream) rather than sacrifice the channel.
 
 The default delegates to `deliver_notification` (correct for stdio's shared
 stream, which has no per-request channel to protect).
@@ -244,6 +250,27 @@ header) echo the negotiated one rather than a static default. Default is a no-op
 set_negotiated_version!(::Transport, ::String) = nothing
 
 """
+    task_pushes_allowed(transport::Transport) -> Bool
+
+Whether a legacy (SEP-1686) background task may push messages to the client on its
+own, outside any request: its status notification, its progress notifications and
+the log records its handler writes. A background task has no request to answer on,
+so these travel on whatever the transport offers for unrequested messages. `true`
+by default: a transport with one client, such as stdio, has nobody else to reach.
+A transport whose unrequested messages can reach a client other than the task's
+owner returns `false`; the owner then reads the task's state with `tasks/get` and
+`tasks/result`, which check the owner. The specification makes these notifications
+optional and tells requestors not to rely on them.
+
+# Arguments
+- `transport::Transport`: The transport instance
+
+# Returns
+- `Bool`: Whether a background task's own messages are sent on this transport
+"""
+task_pushes_allowed(::Transport) = true
+
+"""
     close(transport::Transport) -> Nothing
 
 Close the transport connection and clean up resources.
@@ -254,7 +281,7 @@ Close the transport connection and clean up resources.
 # Returns
 - `Nothing`
 """
-function close end
+close(transport::Transport)
 
 """
     is_connected(transport::Transport) -> Bool
@@ -307,3 +334,36 @@ function flush(transport::Transport)
     # Default: no-op for unbuffered transports
     nothing
 end
+
+"""
+    request_session_state(transport::Transport, state::ServerState) -> ServerState
+
+The state of the legacy session the message just read belongs to. A transport with one
+client (stdio) has one session, whose state is the run's own `state`.
+"""
+request_session_state(::Transport, state) = state
+
+"""
+    legacy_sessions(transport, state::ServerState) -> Vector
+
+The transport's legacy sessions, as pairs of the session's state and the session to pass
+to [`send_session_notification`](@ref).
+"""
+legacy_sessions(::Any, state) = Any[(state, nothing)]
+
+"""
+    send_session_notification(transport::Transport, session, notification::String) -> Nothing
+
+Send a notification to one legacy session, outside any request.
+"""
+send_session_notification(transport::Transport, session, notification::String) =
+    send_notification(transport, notification)
+
+"""
+    ambient_delivery(transport::Transport) -> Bool
+
+Whether a message that belongs to no request (a log record of the server itself, or of a
+task a handler left running) may go to a client. `false` when several clients are
+connected: it is nobody's in particular, and could belong to another client's request.
+"""
+ambient_delivery(::Transport) = true

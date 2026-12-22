@@ -24,6 +24,10 @@ start!(server)
 
 The server will read JSON-RPC messages from stdin and write responses to stdout.
 
+Standard output belongs to the protocol. While the server runs, whatever a tool, a library
+or a subprocess prints goes to standard error instead. A script must not print before it
+calls `start!`.
+
 ## Streamable HTTP Transport
 
 The Streamable HTTP transport implements the MCP protocol over HTTP with Server-Sent Events (SSE) support. This enables web-based clients and provides real-time streaming capabilities.
@@ -95,6 +99,13 @@ HTTP transport uses session-based communication for security and state tracking:
 2. **Session Creation**: Server responds with `Mcp-Session-Id` header  
 3. **Subsequent Requests**: Client includes session ID in `Mcp-Session-Id` header
 
+Each client that initializes gets a session of its own, with its own negotiated version,
+resource subscriptions, log level and `GET` stream. With authentication a session belongs
+to the user who opened it. Clients that never send their id share a session with each
+other (with the same user's, under authentication), and never with a client that sends
+its id: send it on every request, the `GET` included. The server keeps 1000 sessions and
+drops the one unused for longest.
+
 ```bash
 # Initialize and get session ID
 curl -X POST http://localhost:3000/ \
@@ -122,9 +133,14 @@ Clients must accept both content types (send `Accept: application/json,
 text/event-stream`); if a client accepts only JSON, request-scoped notifications are
 dropped and it receives the plain response.
 
-Out-of-band notifications — background MCP Tasks status updates
-(`notifications/tasks/status`) and anything emitted outside request handling — flow on
-a standalone stream that clients open with a `GET` request:
+Out-of-band notifications — anything emitted outside request handling, such as
+list-changed and resource-updated announcements — flow on a standalone stream that
+clients open with a `GET` request, one per session. Progress messages are never put on
+it, and a background MCP Task sends its status and progress notifications on stdio only
+(see [Tools](tools.md)). A request's log records travel on its own reply, those of a Julia
+task its handler started included; what such a task logs after the reply goes to the
+server's own log. Records that belong to no request reach a client only while it is the
+only one.
 
 ```bash
 curl -N -H 'Accept: text/event-stream' http://127.0.0.1:3000/
@@ -259,12 +275,14 @@ The HTTP transport returns appropriate HTTP status codes:
 - `400 Bad Request` - Missing required session ID, malformed requests, and modern-era
   protocol violations (SEP-2243 header mismatch `-32020`, missing client capability
   `-32021`, unsupported version `-32022`)
-- `401 Unauthorized` - Missing, malformed, or invalid bearer token (auth enabled), or
-  a supplied session ID that does not match the session
+- `401 Unauthorized` - Missing, malformed, or invalid bearer token (auth enabled)
 - `403 Forbidden` - Authenticated but not permitted (missing scope or allowlist), or a
   request rejected by the DNS-rebinding Host/Origin guard
-- `404 Not Found` - Unknown endpoints, and unknown methods on modern-era requests
+- `404 Not Found` - Unknown endpoints, unknown methods on modern-era requests, and a
+  session ID the server does not know (it may have restarted): the client initializes again
 - `500 Internal Server Error` - Server-side errors
+- `503 Service Unavailable` - The server is stopping, or cannot check access tokens because
+  the identity service does not answer
 
 ### Performance Considerations
 
@@ -272,9 +290,7 @@ For production deployments:
 
 1. **Binding**: Use `host = "0.0.0.0"` to accept external connections
 2. **Port Selection**: Avoid common ports; use application-specific ports
-3. **Session Management**: Monitor session count and implement cleanup
-4. **SSE Connections**: Limit concurrent SSE streams per client
-5. **Origin Validation**: Always configure allowed origins in production
+3. **Origin Validation**: Always configure allowed origins in production
 
 ### Troubleshooting
 

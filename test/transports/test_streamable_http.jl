@@ -470,6 +470,15 @@
         r = post(mhdrs("tools/call"), call_msg(7))                     # missing Mcp-Name
         @test r.status == 400
         @test JSON.parse(String(r.body))["error"]["code"] == -32020
+        # A repeated header reaches the handler as one value with a comma, and is refused
+        # because it is not the name in the body; a comma as such is allowed (a resource's
+        # address may hold one)
+        r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "echo", "Mcp-Name" => "echo"]), call_msg(8))
+        @test r.status == 400
+        comma = "file:///data/a,b.txt"
+        r = post(vcat(mhdrs("resources/read"), ["Mcp-Name" => comma]), Dict("jsonrpc" => "2.0", "id" => 8,
+            "method" => "resources/read", "params" => Dict("uri" => comma, "_meta" => call_msg(8)["params"]["_meta"])))
+        @test r.status != 400 || JSON.parse(String(r.body)).error.code != -32020
         r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "wrong"]), call_msg(8))
         @test r.status == 400
         r = post(vcat(mhdrs("tools/call"), ["Mcp-Name" => "echo"]), call_msg(9))
@@ -581,6 +590,123 @@
         @test !haskey(JSON.parse(String(r.body))["result"], "resultType")
 
         # Clean up
+        server.active = false
+        ModelContextProtocol.close(transport)
+        timer = Timer(2)
+        while !istaskdone(server_task) && isopen(timer)
+            sleep(0.1)
+        end
+        Base.close(timer)
+    end
+
+    @testset "A mistyped version marker is refused before any session effect" begin
+        port = 19090 + rand(1001:2000)
+        transport = HttpTransport(port = port, session_required = true)
+        echo_tool = MCPTool(name = "echo", description = "Echo", parameters = [
+                ToolParameter(name = "message", type = "string", description = "m", required = true)],
+            handler = args -> TextContent(text = args["message"]))
+        server = mcp_server(name = "marker-http", version = "1.0.0", tools = [echo_tool])
+        server.transport = transport
+        ModelContextProtocol.connect(transport)
+        server_task = @async start!(server)
+        sleep(2)
+
+        url = "http://127.0.0.1:$port/"
+        base = ["Content-Type" => "application/json",
+                "Accept" => "application/json, text/event-stream"]
+        post(hdrs, msg) = HTTP.post(url, hdrs, JSON.json(msg); status_exception = false)
+        marked(version) = Dict(
+            "io.modelcontextprotocol/protocolVersion" => version,
+            "io.modelcontextprotocol/clientCapabilities" => Dict())
+        initialize(id, meta = nothing) = Dict(
+            "jsonrpc" => "2.0", "id" => id, "method" => "initialize",
+            "params" => merge(
+                Dict{String,Any}("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
+                                 "clientInfo" => Dict("name" => "l", "version" => "1")),
+                meta === nothing ? Dict{String,Any}() : Dict{String,Any}("_meta" => meta)))
+
+        # An initialize whose marker is not a string: refused with the request's
+        # id, and no session is created for it
+        for (id, version) in ((1, nothing), (2, 20260728), (3, Dict("v" => "2026-07-28")))
+            r = post(base, initialize(id, marked(version)))
+            @test r.status == 400
+            body = JSON.parse(String(r.body))
+            @test body["error"]["code"] == -32602 && body["id"] == id
+            @test occursin("must be a string", body["error"]["message"])
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+            @test transport.session_id === nothing
+        end
+
+        # A notification with such a marker is acknowledged and dropped without a
+        # session being created for it, whatever it is called
+        for method in ("notifications/initialized", "initialize")
+            r = post(base, Dict("jsonrpc" => "2.0", "method" => method,
+                                "params" => Dict("_meta" => marked(nothing))))
+            @test r.status == 202
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+            @test transport.session_id === nothing
+        end
+
+        # A well-formed legacy initialize still creates the session
+        init = post(vcat(base, ["MCP-Protocol-Version" => "2025-11-25"]), initialize(4))
+        @test init.status == 200
+        session = HTTP.header(init, "Mcp-Session-Id", "")
+        @test !isempty(session)
+        state = transport.sessions[session].state
+        @test !state.initialized
+
+        # A notification with such a marker is acknowledged and dropped, without
+        # the legacy headers, and the session is not looked at (the right one,
+        # none, a wrong one): it does not complete the legacy handshake
+        for hdrs in (vcat(base, ["Mcp-Session-Id" => session]), base,
+                     vcat(base, ["Mcp-Session-Id" => "not-the-session"]))
+            r = post(hdrs, Dict(
+                "jsonrpc" => "2.0", "method" => "notifications/initialized",
+                "params" => Dict("_meta" => marked(nothing))))
+            @test r.status == 202
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        end
+        sleep(0.5)
+        @test !state.initialized
+        # An ordinary notification still needs its session
+        r = post(base, Dict("jsonrpc" => "2.0", "method" => "notifications/initialized"))
+        @test r.status == 400
+        # ...and the ordinary one does
+        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
+            "jsonrpc" => "2.0", "method" => "notifications/initialized"))
+        @test r.status == 202
+        timer = Timer(5)
+        while !state.initialized && isopen(timer)
+            sleep(0.05)
+        end
+        Base.close(timer)
+        @test state.initialized
+
+        # A request with such a marker gets the same answer with a session, without
+        # one, and with a wrong one: the session is not looked at
+        tools_list(id, meta) = Dict("jsonrpc" => "2.0", "id" => id, "method" => "tools/list",
+                                    "params" => Dict("_meta" => meta))
+        for (id, hdrs) in ((5, base), (6, vcat(base, ["Mcp-Session-Id" => session])),
+                           (7, vcat(base, ["Mcp-Session-Id" => "not-the-session"])))
+            r = post(hdrs, tools_list(id, marked(7)))
+            @test r.status == 400
+            body = JSON.parse(String(r.body))
+            @test body["error"]["code"] == -32602 && body["id"] == id
+            @test HTTP.header(r, "Mcp-Session-Id", "") == ""
+        end
+
+        # Nothing changed for requests that are well formed in either era
+        r = post(vcat(base, ["Mcp-Session-Id" => session]),
+                 Dict("jsonrpc" => "2.0", "id" => 8, "method" => "tools/list", "params" => Dict()))
+        @test r.status == 200 && !haskey(JSON.parse(String(r.body))["result"], "resultType")
+        r = post(vcat(base, ["Mcp-Session-Id" => session]), Dict(
+            "jsonrpc" => "2.0", "id" => 9, "method" => "tools/list",
+            "params" => Dict("_meta" => Dict("some.vendor/key" => 7))))
+        @test r.status == 200
+        r = post(vcat(base, ["MCP-Protocol-Version" => "2026-07-28", "Mcp-Method" => "tools/list"]),
+                 tools_list(10, marked("2026-07-28")))
+        @test r.status == 200 && JSON.parse(String(r.body))["result"]["resultType"] == "complete"
+
         server.active = false
         ModelContextProtocol.close(transport)
         timer = Timer(2)
@@ -717,7 +843,7 @@
             # RFC 9110 — SSE is named only in the second one, and the request
             # must not be rejected.)
             body2 = listen_body("sub-2")
-            sock = HTTP.Sockets.connect("127.0.0.1", port)
+            sock = Sockets.connect("127.0.0.1", port)
             write(sock,
                 "POST / HTTP/1.1\r\n" *
                 "Host: 127.0.0.1:$port\r\n" *
@@ -818,7 +944,8 @@
         @test hs(req, "mcp-method") == "tools/list"        # case-insensitive name
         @test hs(req, "Mcp-Name") === nothing
         req2 = HTTP.Request("POST", "/", ["Mcp-Method" => "a", "MCP-METHOD" => "b"])
-        @test hs(req2, "Mcp-Method") === :invalid          # duplicates rejected
+        # Never one of the two: HTTP.jl 2 joins them as it does repeated lines on the wire
+        @test hs(req2, "Mcp-Method") in (:invalid, "a,b")
         req3 = HTTP.Request("POST", "/", ["Mcp-Name" => "foo\tbar"])
         @test hs(req3, "Mcp-Name") == "foo\tbar"           # tab is legal in values
         # HTTP.jl's client-side Request constructor rejects NUL, but the SERVER
@@ -891,7 +1018,7 @@
             )
             @test response.status == 403
         catch e
-            if e isa HTTP.ExceptionRequest.StatusError
+            if e isa HTTP.StatusError
                 @test e.response.status == 403
             else
                 # Rethrow unexpected errors
@@ -1096,6 +1223,9 @@
         # the connection and a client that pools connections loses its next request
         # ("other side closed"). The read is bounded in bytes and in time; past
         # either bound the response says `Connection: close` and the server closes.
+        # That is on HTTP.jl 1. HTTP.jl 2 reads no body on the handler's behalf: it says
+        # `Connection: close`, and the client makes its next request on a new connection.
+        http2 = ModelContextProtocol.HTTP_V2
         port = 19090 + rand(1001:2000)
         transport = HttpTransport(port = port)
         server = mcp_server(name = "reject-early", version = "1.0.0")
@@ -1117,7 +1247,7 @@
         # the connection, or `wait` seconds passed.
         # Returns (received text, whether the server closed, seconds until done).
         function exchange(parts...; want = 2, wait = 5, to = port)
-            sock = HTTP.Sockets.connect("127.0.0.1", to)
+            sock = Sockets.connect("127.0.0.1", to)
             received = IOBuffer()
             reader = @async try
                 while !eof(sock)
@@ -1170,7 +1300,16 @@
             ("415", head("POST", "/", vcat(text_plain, ["Transfer-Encoding" => "chunked"])) *
                     "80000\r\n" * "x"^(512 * 1024) * "\r\n80000\r\n" * "y"^(512 * 1024) * "\r\n0\r\n\r\n"),
         ]
+        # One early answer and a good request after it, on HTTP.jl 2
+        function early_then_good(first, next, status; to = port)
+            responses, closed, _ = exchange(first; want = 1, to = to)
+            @test statuses(responses) == [status]
+            @test closed == occursin(r"(?i)\r\nconnection: close\r\n", responses)
+            @test statuses(exchange(next; want = 1, to = to)[1]) == ["200"]
+            responses
+        end
         for (status, first) in early
+            http2 && (early_then_good(first, good, status); continue)
             responses, closed, _ = exchange(first, 0.3, good)
             @test statuses(responses) == [status, "200"]
             @test !closed
@@ -1182,11 +1321,23 @@
         # response: a status line and headers, not a bare body
         for (status, path, headers) in (("404", "/elsewhere", json), ("415", "/", text_plain))
             first = request("POST", path, vcat(headers, ["Expect" => "100-continue"]), body)
-            responses, closed, _ = exchange(first, 0.3, good)
-            @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 $status", responses)
-            @test statuses(responses) == [status, "200"]
+            if http2   # it asks for a body only when the handler reads one
+                responses = early_then_good(first, good, status)
+                @test startswith(responses, "HTTP/1.1 $status")
+            else
+                responses, closed, _ = exchange(first, 0.3, good)
+                @test occursin("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 $status", responses)
+                @test statuses(responses) == [status, "200"]
+            end
             @test occursin(r"(?i)HTTP/1\.1 404[^\r]*\r\n(?:[^\r]+\r\n)*content-length: 9\r\n", responses) ||
                   status != "404"
+        end
+
+        # Two origins on repeated lines are refused, however HTTP.jl hands them over
+        for names in (("Origin", "Origin"), ("Origin", "origin"))
+            twice = request("GET", "/", ["Host" => host, names[1] => "http://localhost/",
+                                         names[2] => "https://example.test"], "")
+            @test statuses(exchange(twice; want = 1)[1]) == ["403"]
         end
 
         # A body over the limit is not read: the response comes at once, says the
@@ -1225,7 +1376,7 @@
         @test statuses(responses) == ["415"]
         @test occursin(r"(?i)\r\nconnection: close\r\n", responses)
         @test closed
-        @test 4 < elapsed < 9
+        @test (http2 ? 0 : 4) < elapsed < 9   # HTTP.jl 2 does not wait for the body
 
         # The 401 of a server that requires a bearer token: the path a remote
         # deployment meets from every client that has not signed in yet
@@ -1247,13 +1398,160 @@
                                              "Authorization" => "Bearer $token"], body)
         unsigned = request("POST", "/", ["Host" => auth_host, "Content-Type" => "application/json"], body)
         for first in (unsigned, signed("sk-wrong"))
-            responses, closed, _ = exchange(first, 0.3, signed("sk-good"); to = auth_port)
-            @test statuses(responses) == ["401", "200"]
-            @test !closed
+            if http2
+                responses = early_then_good(first, signed("sk-good"), "401"; to = auth_port)
+            else
+                responses, closed, _ = exchange(first, 0.3, signed("sk-good"); to = auth_port)
+                @test statuses(responses) == ["401", "200"]
+                @test !closed
+            end
             @test occursin(r"(?i)\r\nwww-authenticate: Bearer", responses)
         end
         auth_server.active = false
         ModelContextProtocol.close(auth_transport)
+
+        # After `Expect: 100-continue` the server sends the interim `100 Continue`
+        # and then one complete response, whatever the answer is. `complete` reads
+        # what a connection returned as a strict client would: each response is a
+        # status line, headers, and a body of the declared length or in chunks up
+        # to the terminating chunk. It returns the statuses of the complete
+        # responses in order, and whatever is left over.
+        function complete(text)
+            found = String[]
+            at = 1
+            while true
+                m = match(r"\GHTTP/1\.1 (\d\d\d)[^\r\n]*\r\n((?:[^\r\n]+\r\n)*)\r\n", text, at)
+                m === nothing && break
+                next = at + ncodeunits(m.match)
+                if m[1][1] != '1'   # an interim response has no body
+                    fields = "\r\n" * lowercase(m[2])
+                    declared = match(r"\r\ncontent-length: (\d+)\r\n", fields)
+                    if declared !== nothing
+                        next += parse(Int, declared[1])
+                        next - 1 <= ncodeunits(text) || break
+                    elseif occursin("\r\ntransfer-encoding: chunked\r\n", fields)
+                        ended = false
+                        while !ended
+                            chunk = match(r"\G([0-9a-fA-F]+)\r\n", text, next)
+                            chunk === nothing && break
+                            len = parse(Int, chunk[1]; base = 16)
+                            next += ncodeunits(chunk.match) + len + 2
+                            next - 1 <= ncodeunits(text) || break
+                            text[next-2:next-1] == "\r\n" || break
+                            ended = len == 0
+                        end
+                        ended || break
+                    else
+                        break   # a body that only the end of the connection would end
+                    end
+                end
+                push!(found, String(m[1]))
+                at = next
+            end
+            found, text[at:end]
+        end
+        @test complete("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n") ==
+              (["100", "200"], "")
+        @test complete("HTTP/1.1 100 Continue\r\n\r\n{}HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")[1] == ["100"]
+        @test complete("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n")[1] == []
+
+        # The client of these requests waits: it sends the head with the header,
+        # and the body only after a pause in which the interim reply arrives
+        expecting(headers, payload) =
+            (head("POST", "/", vcat(headers, ["Expect" => "100-continue",
+                                              "Content-Length" => string(ncodeunits(payload))])), 0.3, payload)
+        accepting(at) = ["Host" => at, "Content-Type" => "application/json",
+                         "Accept" => "application/json, text/event-stream"]
+        modern(method) = vcat(accepting(host), ["MCP-Protocol-Version" => "2026-07-28", "Mcp-Method" => method])
+        modern_body(method) = """{"jsonrpc":"2.0","id":3,"method":"$method","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"""
+
+        # A JSON-RPC answer in each era, and a 2026-07-28 error that maps to 404
+        for (status, headers, payload) in (("200", accepting(host), body),
+                                           ("200", modern("server/discover"), modern_body("server/discover")),
+                                           ("404", modern("no/such"), modern_body("no/such")))
+            responses, closed, _ = exchange(expecting(headers, payload)..., 0.3, good; want = 2)
+            @test complete(responses) == (["100", status, "200"], "")
+            @test !closed
+        end
+
+        # The 500 for a request body the server cannot read (a chunk size that is
+        # not a number) ends its own body, with the header and without it
+        bad_chunks = "zz\r\nabc\r\n0\r\n\r\n"
+        chunked = vcat(accepting(host), ["Transfer-Encoding" => "chunked"])
+        responses, closed, _ = exchange(head("POST", "/", vcat(chunked, ["Expect" => "100-continue"])), 0.3,
+                                        bad_chunks; want = 1)
+        @test complete(responses) == (["100", "500"], "")
+        @test closed
+        responses, closed, _ = exchange(head("POST", "/", chunked) * bad_chunks; want = 1)
+        @test complete(responses) == (["500"], "")
+        @test occursin("\"code\":-32603", responses)   # the client is told, as JSON-RPC
+        @test closed
+
+        # A request whose handler throws before it answers (here a token check
+        # that fails with an exception, `ThrowingValidator` in runtests.jl) gets
+        # the same bare 500 with the header as without it
+        throwing_port = port + 3
+        throwing_transport = HttpTransport(port = throwing_port, auth = ModelContextProtocol.AuthMiddleware(
+            config = ModelContextProtocol.OAuthConfig(issuer = "local", audience = "local"),
+            validator = ThrowingValidator()))
+        throwing_server = mcp_server(name = "expect-throwing", version = "1.0.0")
+        throwing_server.transport = throwing_transport
+        ModelContextProtocol.connect(throwing_transport)
+        throwing_task = @async start!(throwing_server)
+        sleep(2)
+        bearer = vcat(accepting("127.0.0.1:$throwing_port"), ["Authorization" => "Bearer any"])
+        responses, closed, _ = exchange(expecting(bearer, body)...; want = 1, to = throwing_port)
+        @test complete(responses) == (http2 ? ["500"] : ["100", "500"], "")
+        @test closed
+        responses, closed, _ = exchange(request("POST", "/", bearer, body); want = 1, to = throwing_port)
+        @test complete(responses) == (["500"], "")
+        @test closed
+        throwing_server.active = false
+        ModelContextProtocol.close(throwing_transport)
+
+        # On a server that requires a session: the answer to `initialize`, the 400
+        # for a missing session id, the 404 for one the server did not give out,
+        # and a request inside the session
+        session_port = port + 2
+        session_transport = HttpTransport(port = session_port, session_required = true)
+        session_server = mcp_server(name = "expect-session", version = "1.0.0",
+            tools = [MCPTool(name = "slow", description = "Answer after two seconds", parameters = [],
+                             handler = _ -> (sleep(2); TextContent(text = "late")))])
+        session_server.transport = session_transport
+        ModelContextProtocol.connect(session_transport)
+        session_task = @async start!(session_server)
+        sleep(2)
+        session_host = "127.0.0.1:$session_port"
+        first_message = """{"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"expecting","version":"1"}}}"""
+        responses, _, _ = exchange(expecting(accepting(session_host), first_message)...; want = 1, to = session_port)
+        @test complete(responses) == (["100", "200"], "")
+        @test occursin("\"id\":7", responses)
+        given = match(r"(?i)\r\nmcp-session-id: ([^\r]+)\r\n", responses)
+        @test given !== nothing
+        session = given === nothing ? "" : String(given[1])
+        in_session(id) = vcat(accepting(session_host), ["Mcp-Session-Id" => id])
+        in_session_good = request("POST", "/", in_session(session), body)
+        other = ModelContextProtocol.generate_session_id()
+        for (status, headers, says) in (("400", accepting(session_host), "Session ID required"),
+                                        ("404", in_session(other), "Invalid session"),
+                                        ("200", in_session(session), "\"id\":1"))
+            responses, closed, _ = exchange(expecting(headers, body)..., 0.3, in_session_good;
+                                            want = 2, to = session_port)
+            @test complete(responses) == (["100", status, "200"], "")
+            @test occursin(says, responses)
+            @test !closed
+        end
+
+        # A request still being processed when the transport closes gets the bare
+        # 500 too, not the interim reply and then a closed connection
+        slow_call = """{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"slow","arguments":{}}}"""
+        in_flight = @async exchange(expecting(in_session(session), slow_call)...; want = 1, wait = 10, to = session_port)
+        sleep(1.2)
+        session_server.active = false
+        ModelContextProtocol.close(session_transport)
+        responses, closed, _ = fetch(in_flight)
+        @test complete(responses) == (["100", "500"], "")
+        @test closed
 
         # A pooling client: rejected and good requests alternating
         for _ in 1:20

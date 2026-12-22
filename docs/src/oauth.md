@@ -53,6 +53,7 @@ missing scope — see [Per-tool authorization](@ref).)
 | No token | `401` | `Bearer resource_metadata="…"` |
 | Invalid/expired/forged token | `401` | `Bearer error="invalid_token", …` |
 | Valid token, missing scope or not allowlisted | `403` | `Bearer error="insufficient_scope", …` |
+| The token could not be checked (identity service down, slow or rate-limited) | `503` | none; `Retry-After: 5` |
 
 When `resource_metadata` is configured on the transport (strongly recommended whenever
 auth is enabled), the `WWW-Authenticate` header points the client at the Protected
@@ -118,8 +119,17 @@ OAuthConfig(;
     required_scopes::Vector{String} = String[],       # all must be present on every request
     jwks_uri::Union{String,Nothing} = nothing,        # informational
     introspection_endpoint::Union{String,Nothing} = nothing,  # used by IntrospectionValidator
+    require_subject::Bool = false,                    # refuse a token that names no subject
 )
 ```
+
+A caller is identified by the token's issuer and subject together. A token that names
+no subject (no `sub` claim; for introspection, neither `sub` nor `username`) is accepted
+by default under the subject `"unknown"`, which every such token shares: their callers
+are one owner for tasks and for anything else bound to the caller, and the server logs
+one warning when it first accepts such a token. Set `require_subject = true` to refuse
+these tokens with `invalid_token`; do so on any server that more than one caller reaches
+with them.
 
 `issuer` and `audience` are **fail-closed**: when set, a token that lacks a matching
 `iss`/`aud` is rejected (a forged token cannot pass by simply *omitting* the claim).
@@ -226,6 +236,8 @@ network round-trip to the AS.
 
 ```julia
 auth = create_github_auth(;
+    client_id     = ENV["GITHUB_CLIENT_ID"],      # the GitHub application your clients
+    client_secret = ENV["GITHUB_CLIENT_SECRET"],  # sign in to
     allowed_users = ["alice", "bob"],   # GitHub logins; empty = any authenticated user
     required_org  = "JuliaSMLM",         # optional: require *active* org membership
     cache_ttl_seconds = 300,
@@ -234,7 +246,15 @@ auth = create_github_auth(;
 
 Validates a GitHub access token by calling GitHub's `/user` API, with a short-lived
 cache. `required_org` additionally requires **active** (not pending) membership in the
-named organization. This authenticates GitHub users *directly* against the package — a
+named organization.
+
+!!! warning "Pass `client_id` and `client_secret`"
+    With them, GitHub is asked whether the token was issued to *your* application, and
+    any other token is refused. Without them a token issued to any GitHub application is
+    accepted, so the operator of another site where one of your users signed in with
+    GitHub could use that token here; a warning says so when the middleware is built.
+
+This authenticates GitHub users *directly* against the package — a
 different model from brokering GitHub through an Authorization Server (which is what the
 [Deployment](@ref) guide does, and which the package sees as ordinary JWTs).
 
@@ -269,6 +289,12 @@ This is the simplest authorization model: "valid token *and* on the list."
     exactly (case-folding a stable identifier could collide two principals). Pass
     `case_insensitive_allowlist = false` (on `AuthMiddleware` or any `create_*_auth`
     constructor) for exact username matching.
+
+!!! note "A display name is not a username"
+    For a JWT the username is the `preferred_username` claim. A token without one gets its
+    `name` claim as `AuthenticatedUser.username`, for display only: that text is chosen by
+    the account's holder, so the allowlist never matches it
+    (`username_is_display_name` is `true`). List such users by subject.
 
 ## Per-tool authorization
 

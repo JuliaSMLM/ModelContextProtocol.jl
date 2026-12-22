@@ -1,7 +1,10 @@
 using Test
 using ModelContextProtocol
 using JSON, URIs, DataStructures, Logging, Base64, HTTP, Dates
+using Sockets: Sockets
 using OrderedCollections: LittleDict
+using SHA: sha256  # digest checks in the Skills tests
+import YAML  # test-only: a real YAML parser reads the SKILL.md headers the package writes
 import MbedTLS  # test-only: RS256 fixture signing (sign_rs256_fixture in test/auth/test_auth.jl)
 import StructTypes  # test-only: loads ModelContextProtocolStructTypesExt (test/utils/serialization.jl)
 
@@ -31,6 +34,22 @@ using ModelContextProtocol: match_uri_template, handle_list_resource_templates,
 const ON_CI   = get(ENV, "CI", "false") == "true"
 const RUN_E2E = get(ENV, "MCP_TEST_E2E", ON_CI ? "false" : "true") == "true"
 
+# A logger that hands every message to a function and does not swallow what that
+# function throws (the Skills registration tests use it to act in mid-registration)
+struct CallbackLogger <: Logging.AbstractLogger
+    f::Function
+end
+Logging.min_enabled_level(::CallbackLogger) = Logging.Warn
+Logging.shouldlog(::CallbackLogger, args...) = true
+Logging.catch_exceptions(::CallbackLogger) = false
+Logging.handle_message(logger::CallbackLogger, level, message, args...; kwargs...) = logger.f(string(message))
+
+# A token check that fails with an exception instead of a refusal (the HTTP
+# transport tests use it for a request whose handler throws before it answers)
+struct ThrowingValidator <: ModelContextProtocol.TokenValidator end
+ModelContextProtocol.validate_token(::ThrowingValidator, token::AbstractString,
+                                    config::ModelContextProtocol.OAuthConfig) = error("the token check failed")
+
 @testset "ModelContextProtocol.jl" begin
     include("core/types.jl")
     include("core/server.jl")
@@ -40,6 +59,7 @@ const RUN_E2E = get(ENV, "MCP_TEST_E2E", ON_CI ? "false" : "true") == "true"
     include("features/auto_register.jl")
     include("features/test_tasks.jl")
     include("features/test_subscriptions.jl")
+    include("features/test_skills.jl")
     include("protocol/jsonrpc.jl")
     include("protocol/handlers.jl")
     include("protocol/parameters.jl")
@@ -49,13 +69,22 @@ const RUN_E2E = get(ENV, "MCP_TEST_E2E", ON_CI ? "false" : "true") == "true"
     include("protocol/test_tasks_extension.jl")
     include("protocol/test_completion.jl")
     include("protocol/test_param_headers.jl")
+    include("protocol/test_review_defects.jl")
+    include("protocol/test_review_defects_2.jl")
+    include("protocol/test_failures_and_secrets.jl")
+    include("protocol/test_calls_and_results.jl")
+    include("protocol/test_handler_values.jl")
+    include("protocol/test_message_routes.jl")
     include("utils/serialization.jl")
     include("utils/logging.jl")
     include("transports/test_stdio.jl")
     include("transports/test_http.jl")
     include("transports/test_streamable_http.jl")
+    include("transports/test_http_sessions.jl")
     include("integration/full_server.jl")
     include("auth/test_auth.jl")
+    include("auth/test_identity_services.jl")
+    include("auth/test_identity_and_scopes.jl")
 
     if RUN_E2E
         include("e2e/test_protocol_e2e.jl")

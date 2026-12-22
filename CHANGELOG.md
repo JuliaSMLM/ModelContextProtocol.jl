@@ -7,7 +7,240 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+JSON.jl (1.12 or later) replaces JSON3.jl, which is deprecated, and StructTypes.jl is an
+optional dependency. This changes what a handler receives and how its results are written.
+
+What a handler receives:
+
+- An object in a tool's arguments is a `JSON.Object`. `obj.key`, `obj[:key]`, `obj["key"]`,
+  `haskey` and `get(obj, :key, default)` work as before. Its keys are `String` and not
+  `Symbol` when it is iterated: `k == :a` becomes `k == "a"`, and `Dict{Symbol,Any}(obj)`
+  becomes `Dict(Symbol(k) => v for (k, v) in obj)`. The forms of `get` with a type, such as
+  `get(obj, Int, :key)`, are gone. `copy(obj)` shares the values inside; use `deepcopy` for a
+  copy to change. It looks a key up from the start each time: for one with thousands of
+  keys, make a `Dict(obj)` first.
+- An array is a `Vector{Any}`, also when it holds only numbers, so a method for
+  `AbstractVector{<:Real}` no longer takes it: convert it first, as in
+  `Float64.(args["values"])`.
+- Numbers are read as before: `10.0` is the integer `10`, wherever it stands. One exception:
+  a whole number inside a list or object that follows a decimal number in a list, as in
+  `[1.5, {"a": 1}]`, stays an integer; it became a `Float64`. A request that holds one and
+  waits for its user's answer while the server is updated has to be started again.
+
+How a result is written:
+
+- A matrix is a list of its columns and not one flat list, a rational number
+  `{"num":3,"den":4}` and not a decimal number, a vector of pairs one object and not a list
+  of objects, a regular expression its pattern without `r"` and flags, `Some(x)` an object
+  with `value`, an array of no dimensions its element, and a function its name and not an
+  error.
+- A `DateTime` has no fraction when it has no milliseconds and otherwise three digits, and a
+  `Time` keeps its microseconds and nanoseconds.
+- The keys of a `Dict` are written in alphabetical order.
+- The key of a dictionary must be text, a symbol, a number, a date or an enum. Others, such
+  as `missing` or `Day(1)`, are an error: write `string(key)`.
+- A type of yours says how it is written with `JSON.lower` or JSON.jl's field tags. A
+  StructTypes mapping (`lower`, `names`, `excludes`, `omitempties`, a date format) still
+  works when StructTypes is loaded, wherever the value sits in a result; a `JSON.lower` for
+  the type comes before it. A type mapped to `JSON3.RawType` is an error until it has one:
+  `JSON.lower(x::MyType) = JSON.JSONText(text)`. JSON.jl does not ask a `JSON.lower(x)` of
+  a list, an enum or a date type: write `JSON.StructUtils.lower(::JSON.JSONStyle, x::MyType)`. `JSON3.tostring` is not used any more.
+- A type for which JSON.jl or its own package has a rule is written by it: a `DataFrame` is
+  its columns, and a quantity with a unit is text. A field that is not assigned is `null`.
+  A number type of yours that is not a `Real` needs a `JSON.lower` or a `Float64` method.
+- One of this package's content types kept as a handler's state between two requests comes
+  back in the form a client gets it, with `mimeType` and base64 data.
+
+What a client's message may hold:
+
+- A name given twice in one object counts once, with its last value.
+- Text that is not UTF-8, a required parameter that is missing or of the wrong kind, and
+  values nested more than 512 deep are refused before a handler runs; the first two say
+  where. So are numbers JSON does not allow, such as `01`, and text after the message.
+
+### Fixed
+
+- A log record that holds a value whose StructTypes mapping excludes a field no longer shows
+  a client that field. A field hidden only by `JSON.lower` or a field tag is still shown.
+- A string type that masks its text was sent unmasked when a tool, a resource, a prompt, a
+  completion or a question to the client consisted of it alone, and so was a value used as
+  the key of a dictionary.
+- A request with tens of thousands of argument names, in the 2026-07-28 protocol, held the
+  server for seconds.
+- A task whose result cannot be written left a client waiting for `tasks/result`; the client
+  gets an error.
+
+## [0.7.3] - 2026-12-22
+
 ### Added
+
+- HTTP.jl 2 (2.13.5 or later) is supported, beside HTTP.jl 1 (1.10 or later). Julia's
+  package manager picks the version the other packages of an environment allow. On HTTP.jl 2
+  a request that is refused before its body was read is answered `Connection: close`, and
+  the client makes its next request on a new connection. HTTP.jl 2 also refuses by itself,
+  with an empty 400 or 417, some requests HTTP.jl 1 let through: without a `Host` header or
+  with two, with both `Content-Length` and `Transfer-Encoding`, with a folded header line,
+  or with an `Expect` other than `100-continue`. It checks several requests at the same
+  time when Julia has several threads, so a `TokenValidator` of your own that keeps state
+  must protect it with a lock.
+
+### Fixed
+
+- A request whose `MCP-Protocol-Version` names several versions, on one line or on repeated
+  ones, the 2026-07-28 version among them, with a body of an older version was served as the
+  older one. It is refused, as it was when another header stood between two lines.
+- A `GET` stream opened without a session id before any client had initialized stayed with
+  the session it found first, also when that session's client then used its id. It leaves
+  that session.
+- What a token validator logs goes to the server's log. While one client was connected it was
+  sent to that client, also when another's token was checked.
+- A message for a `GET` stream that could not be written is kept for the client's next one.
+
+## [0.7.2] - 2026-12-22
+
+### Security
+
+- When a tool, resource, prompt or completion function throws, the client is sent the
+  exception's text only for `error("...")`, `ArgumentError` and a failed `@assert`. For
+  any other exception it is sent the name of the exception's type, and the full
+  exception goes to the server's log with its stack trace. Before, every exception was
+  written out field by field, and one that holds the server's own values sent them:
+  the arguments of the failed call, or the address and headers of a web request. To
+  tell a client more, throw `error("...")` or return a `CallToolResult` with
+  `is_error = true`.
+- A client that sets its log level to `debug` receives debug records of the server
+  author's own code and of this package's request log, and no longer those of the
+  libraries the server loads. This package's own records stay in the server's log,
+  except the one it writes for each answered request.
+- An exception attached to a log record (`@error "..." exception=(e, catch_backtrace())`)
+  is shown to a client as its type's name, with its text only for the exceptions named
+  above. The server's log has it in full whenever the record is written there.
+- An allowlist no longer matches the `name` claim of a JWT. A token without
+  `preferred_username` still gets its `name` as `AuthenticatedUser.username`, but that
+  text is chosen by the account's holder, so it admitted anyone who chose a listed
+  name. List such users by subject. The new field
+  `AuthenticatedUser.username_is_display_name` says which case it is.
+- `create_github_auth` and `GitHubOAuthValidator` take `client_id` and `client_secret`,
+  and then accept only tokens issued to that GitHub application. Without them they
+  accept a token issued to any GitHub application, as before, and
+  `create_github_auth` now warns about it.
+- Calls to a token introspection endpoint and to GitHub end after 5 seconds and use
+  their own connections. An identity service that stopped answering used to hold every
+  connection of the process, so that no user got in even after it recovered, and a
+  tool's own web requests waited too.
+- When an identity service cannot be reached, is rate-limited or answers with an error,
+  or refuses the server's own credentials (which is now logged),
+  the client is told `503` with `Retry-After`, not `401 invalid_token` (which makes a
+  client discard a good token) or an empty `500`. This includes signing keys that cannot
+  be downloaded; after a failed download the next is tried after 5 seconds, not after
+  `refresh_interval_seconds`.
+
+### Added
+
+- `OAuthConfig(require_subject = true)` refuses a token that names no subject (no
+  `sub` claim; for introspection, neither `sub` nor `username`) with `invalid_token`.
+  The default stays `false`: such a token is accepted under the subject `"unknown"`,
+  as before, and the server now logs one warning when it first accepts one. Every
+  such token shares that subject, so their callers are one owner for tasks. The
+  five-field positional form of `OAuthConfig` still builds.
+- `start!` warns about tools that declare `required_scopes` on an HTTP transport that
+  checks no token, and says what happens to calls to them: with no `auth` the scopes
+  are not checked and the tools run for every caller; with `disable_auth()` every
+  caller is anonymous and holds no scopes, so the tools are refused. Both behaviors
+  are unchanged and are the ones the authentication guide describes.
+
+### Changed
+
+- HTTP.jl 1.10 or later is required (1.5.5 before), for connections kept apart from those of
+  other web requests.
+
+### Fixed
+
+- **Several legacy clients on one HTTP server** shared one session: the second to
+  `initialize` changed the first one's protocol version (its task methods disappeared)
+  and log level, and update notifications went to whichever client read them first. Each
+  client now has its own session, version, subscriptions, log level and `GET` stream. A
+  client that never sends its session id is still served. With several clients, a log
+  record that belongs to no request goes to the server's log and not to one of them.
+  Records a tool writes from a Julia task it started travel on the reply of its request;
+  after that reply they go to the server's log. A client that closes only the sending
+  half of its `GET` connection is taken to have left.
+- A session id the server does not know is answered `404`, as the specification requires,
+  so that a client starts a new session after a server restart. It was `401`, or
+  accepted when nobody had initialized yet.
+- A `GET` stream whose client had disconnected was not noticed, and went on taking messages
+  meant for clients still connected. It now ends at once, and an idle stream is written
+  to every `sse_keepalive_secs`, as `POST` streams are.
+- Over HTTP, `subscriptions/listen` was refused when another client's stream used the same
+  request id.
+- The result of a task that ran longer than its `ttl` (five minutes by default) was lost as
+  soon as there was one. The `ttl` granted now counts from when the task finishes, and a
+  task that waits for its client gets the full time for the answer. A task that was
+  cancelled, or that failed because its client did not answer, is kept for the same time. The `ttl` a task
+  reports counts from its creation, so it grows by the time the task ran.
+- A tool ran although the call left out a required argument. Such a call is now answered
+  with an error result that names the argument (`isError: true`), for `parameters` declared
+  `required` and for the top-level `required` list of an `input_schema`.
+- On stdio, anything a tool, a library or a subprocess printed landed between protocol
+  messages. It goes to standard error while the server runs.
+- Text that is not valid UTF-8 (from a Latin-1 file, say) was sent as raw bytes, which a
+  strict client cannot read. The invalid bytes are replaced by U+FFFD.
+- The documented "delete with confirmation" example went ahead when the user declined.
+- A background task of a 2025-11-25 session (`tools/call` with `task`) pushed its
+  status notification, its progress notifications and the log records of its handler
+  onto the standalone HTTP `GET` stream. Every connected client may read that stream
+  and each message goes to one reader, so another client, signed in as another user
+  or not signed in on a server without auth, could receive the task's id, a failed
+  tool's error text and the progress messages, and the task's owner could miss them.
+  Over HTTP a background task now pushes nothing; its owner reads its state with
+  `tasks/get` and `tasks/result`, which check the owner. On stdio nothing changes.
+  The specification makes these notifications optional. A client that waited for a
+  status notification over HTTP without polling has to poll.
+- `send_progress` called from a Julia task that the tool's handler had started put its
+  message on the standalone HTTP `GET` stream, in both protocol eras: the caller never
+  received it, and another connected client could. The message now travels on the reply
+  stream of the request the context belongs to. Once that request has been answered,
+  or when its client is gone, the message is dropped and `send_progress` returns `false`.
+  At most 1000 messages wait on a reply stream; past that the oldest gives way to the
+  newest, so the last one is kept. On stdio nothing changes.
+- A task of a 2025-11-25 session belonged to the subject of the caller's token alone.
+  Two identity providers can issue the same subject, and on a server that accepts
+  tokens of more than one issuer a caller with the same subject from another issuer
+  could read, fetch, list and cancel the task. Tasks now belong to issuer and subject
+  together, as tasks of the 2026-07-28 extension already did, and a request for a task
+  must hold the scopes its tool requires, as there.
+- The description of `disable_auth` said that all requests are allowed. A tool that
+  declares `required_scopes` is refused under it, as the authentication guide says.
+
+## [0.7.1] - 2026-12-15
+
+### Added
+- **Skills extension** (`io.modelcontextprotocol/skills`, SEP-2640, Beta): serve
+  [Agent Skills](https://agentskills.io/) with `MCPSkill` and `mcp_server(skills = ...)`
+  or `register!`. A skill is built from a folder (`path`) or in memory (`body`,
+  `files`) as a snapshot: every file's size and SHA-256 digest come from the bytes
+  served, and the `SKILL.md` frontmatter header is written by the package from the
+  same values `skills/list` reports, because hosts compare the two and refuse a
+  skill where they differ. (The header reads back equal in the YAML parsers it was
+  tried with, and Claude Code 2.1.341 loaded a skill with a plain header served this
+  way; headers with unusual values have not been tried in Claude Code, and the
+  frontmatter keys `<<` and `__proto__`, which such a parser may not read as
+  ordinary keys, are refused.) Serves `skills/list`, `skills/get` and
+  `resources/directory/read` (`directoryRead: true`), and skill files through
+  `resources/read`, in both eras; the extension is advertised in `server/discover`
+  and in legacy `initialize` once a skill is registered, together with the
+  `resources` capability. Everything under a skill's URI belongs to its snapshot,
+  in any equivalent spelling of that URI (an uppercase authority, a percent-escaped
+  letter, `.` and `..` segments): nested skills, and resources or templates
+  registered there, are refused. While a skill is registered, a `skill` URI that
+  has no such comparable form (userinfo, a port, a query, a fragment, a malformed
+  escape) is neither registered nor served. On POSIX systems a skill folder is read
+  through open directory handles without following links, so a file or folder
+  inside it that is changed during the read cannot lead the read outside (the path
+  to the skill folder itself is trusted as given). The conformance suite's three Skills
+  scenarios run in CI.
 - **URL-mode elicitation**: `elicit_url_request(message, url)` builds an
   `elicitation/create` input request with `mode: "url"`, for interactions that must
   not pass through the client (credentials, payments, third-party authorization).
@@ -23,6 +256,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resource-not-found errors name the missing URI in `error.data.uri` (SEP-2164).
 
 ### Fixed
+- **Components loaded from a folder** (`auto_register_dir`):
+  - A server built and started inside one function answered every call to a
+    folder-loaded tool with an internal error, although `tools/list` showed the tool:
+    its handler was defined after that function began to run, where the function
+    could not see it. The server loop now runs where such handlers are visible.
+  - A relative `auto_register_dir` was read inside this package's own folder, so in an
+    installed package nothing was found and nothing was said. It is now read from the
+    working directory (the old place is still tried when the path names no directory
+    there). A folder that does not exist, or has no `tools`, `resources` or `prompts`
+    folder, logs a warning.
+  - A component file can `include` a file beside it.
+- **A handler defined after the server started** (a tool registered at the REPL beside
+  a running server, a file included later) was answered with an internal error. Tool
+  and prompt handlers, resource and template providers and completion sources are now
+  called where a later definition is visible.
+- **What a tool handler receives and may return.** A call without an `arguments`
+  member passed the handler a `LittleDict`, so a handler written for
+  `Dict{String,Any}`, as the documentation recommends, failed; it now gets a
+  `Dict{String,Any}`. A default value is copied for each call: a handler that changed
+  a mutable default (`push!` to a vector) changed it for every later caller and in the
+  schema `tools/list` reports. A handler that returns `nothing` or `missing` gives an
+  empty content array, as documented; it was an internal error.
+- **HTTP: a POST with an empty body was never answered**, and its connection stayed
+  open until shutdown. It now gets `400` with a `-32700` error.
+- **HTTP: an `initialize` the server refused still started the session** and returned
+  its id, and so did an `initialize` sent as a notification, which the server ignores.
+  A session now starts only when the server accepts an `initialize`. A refused one, or
+  one sent as a notification, starts none and is not given the id of a session that
+  already exists.
+- **A token whose `scp` claim is one string** (as Microsoft Entra writes it) made
+  authentication throw, and the client got an empty `500`. Scopes are read from
+  `scope` or `scp`, written as one string or as an array; an array that holds anything
+  but strings grants no scope. A token whose `sub`, `iss`, `preferred_username` or
+  `name` is not a string, and an introspection response whose `sub`, `iss` or
+  `username` is not a string or whose `active` is not `true`, is refused; these threw
+  the same way.
+- **Protected Resource Metadata for a server mounted on a path.** The URL a `401`
+  names (the resource URL followed by the well-known path) was answered `404` when the
+  resource URL or the `endpoint` had a path such as `/mcp`. The metadata is now also
+  served there, and at the RFC 9728 form (the well-known path followed by the mount).
+  For a resource URL with a query, the URL a `401` names keeps the query at its end.
+- **The key for multi-round state is copied.** `mcp_server(mrtr_state_key = key)` kept
+  the caller's buffer, so clearing that buffer afterwards changed the live key.
+- **`stop!` on a server that is not running returns** instead of throwing
+  `ServerError`, so a shutdown path can call it without asking first.
+- **`connect(transport)` in a program that also loads Sockets.** The package exported
+  a `connect` of its own, which made the name ambiguous beside `Sockets.connect`.
+  `connect`, `close` and `flush` for a transport are now methods of `Sockets.connect`,
+  `Base.close` and `Base.flush`. Code that called them through the package
+  (`ModelContextProtocol.close(transport)`) is unaffected.
+- **Documentation: the calculator examples passed the client's text to `eval`.** A
+  server copied from them let a client run any Julia code. The examples now take two
+  numbers and the name of an operation. If a tool of yours was written from the old
+  examples, change it the same way.
+- **A message that was the path of a file was read from that file.** JSON3 reads a
+  short string that names an existing file as that file. A request body or stdio
+  line consisting of such a path was therefore parsed from the server's disk: a file
+  holding a JSON-RPC request was executed, and for any other file the parse error
+  quoted its first bytes back to the client. Every parse in the package now hands
+  JSON3 bytes (`read_json`), which are never taken as a path, and the parse error
+  says only `Invalid JSON`. The same applied to token payloads and to the answers of
+  introspection and JWKS endpoints.
+- **A prompt argument could stop the server.** A static prompt's template was scanned
+  again after each substitution, so an argument value that held a conditional block
+  of its own (`{?x?...{x}...}`) was expanded without end, on the one loop that serves
+  every request. Text outside ASCII inside a conditional block returned an internal
+  error. The template is now filled in one pass and argument values are copied, never
+  read as template text; a value containing `{other}` is no longer filled from
+  another argument.
+- **`tasks/list` was offered on HTTP with `auth = disable_auth()`.** The list is
+  withheld where the server cannot tell requestors apart; the test was for a missing
+  auth object, and `disable_auth()` installs one under which every caller is the same
+  anonymous requestor. Both places now ask `is_auth_enabled`.
+- **A background task whose tool threw an exception that cannot be displayed never
+  ended** (legacy tasks): building the error message threw again, outside any
+  handler. The message is now always produced and the task ends `failed`. The same
+  exception from a prompt handler ended the server loop (`start!` threw, and neither
+  that request nor any later one was answered). Every reply that quotes an exception,
+  for prompts, resources, completion sources and internal errors, is now built the
+  same guarded way.
 - **HTTP transport: a rejected request no longer breaks its connection.** The 403,
   404, 405, 415 and 401 answers were sent without reading the request body, so the
   server then dropped the connection, and a client that reuses connections lost the
@@ -33,6 +346,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A request with `Expect: 100-continue` to a path the server does not serve got
   `Not Found` with no status line or headers. Every such response is now framed
   in full.
+- HTTP transport: a request with `Expect: 100-continue` that the server read and
+  processed got `100 Continue` followed by the JSON body with no status line and
+  no headers. This held for the JSON answer to any request, `initialize` included,
+  for the `400` sent when a required session id is missing, for the `401` sent for
+  a session id the server did not give out, and for the two `500` answers. Each is
+  now a full response. A request with that header that the transport did not
+  answer at all (one still being processed when the transport closes, one whose
+  handling fails before any answer, such as a custom token check that throws) got
+  `100 Continue` and then a closed connection; it now gets the bare `500` that
+  such a request gets without the header. Requests without
+  that header were answered correctly before and are answered the same way now.
+- HTTP transport: the `500` for a request body the server cannot read (a malformed
+  chunked body) was a chunked response without its last chunk, with or without
+  `Expect: 100-continue`. It now ends.
 - `prompts/get` checks required arguments when `arguments` is omitted, as it already
   did when `arguments` was an empty object. A request that names a prompt with
   required arguments and sends none now gets `-32602` in both cases; before, the
@@ -44,12 +371,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check, so a URL request to a client without URL support now fails the task instead
   of being sent. A hand-built input request is validated when constructed: its
   params are a dictionary and a present elicitation mode is `"form"` or `"url"`.
-  What a handler returns is checked and sent as one snapshot of plain JSON data,
-  so the capability check and the wire form cannot differ.
+  What a handler returns is checked and sent as one snapshot, so the capability
+  check and the wire form cannot differ. Dictionaries, vectors, strings and numbers
+  are copied; any other value JSON3 can write (a struct, an enum, a type with a
+  StructTypes mapping, a `Pair`, a `VersionNumber`, a matrix) is taken as the JSON
+  text it is written as, which is the text 0.7.0 sent. A function, a number that is
+  not finite, and another package's content type are refused.
+- A request whose `_meta` carries `io.modelcontextprotocol/protocolVersion` with a
+  value that is not a string (a number, `null`) gets `-32602`. Before, such a value
+  was read as "no version", so the request was handed to a legacy session and
+  answered under the earlier revision's rules. Over HTTP the answer is a 400 given
+  before any session is checked or created, and a notification with such a marker
+  is acknowledged and dropped.
 - A form request's `requestedSchema` must be an object schema: `"type" => "object"`,
-  and `properties`, when present, a dictionary. The spec requires it and clients
+  and `properties`, when present, an object. The spec requires it and clients
   reject anything else; `elicit_request` now throws `ArgumentError` for a schema
-  without it, which 0.7.0 sent as written.
+  without it, which 0.7.0 sent as written. The schema may be written as a
+  dictionary, a NamedTuple or a struct: it is judged by the JSON object it is sent
+  as.
 - A package content value inside an input request (a `TextContent` in a sampling
   message, an `ImageContent`, resource contents) is sent in the same form as in tool
   results and prompts: base64 data, `mimeType`, the URI as a string, and no null
@@ -57,19 +396,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients reject.
 
 ### Changed
+- HTTP.jl 1.5.5 or later is required; before, any 1.x version was allowed. The HTTP
+  transport tells whether a response has been started from a counter that HTTP.jl
+  1.0.0 to 1.5.4 start at 0 and later versions at -1. On the older versions the
+  transport's own `500` answers were never sent, and a request with
+  `Expect: 100-continue` that ended in one got no answer.
 - Conformance CI now runs the official suite at its 2026-11-10 revision and gates on
   the frozen `--requirements 2026-07-28` set, which passes in full (196 checks). The
   fixture server gained the suite's MRTR (`input-required-result-*`) and JSON Schema
   2020-12 fixtures, so those scenarios are measured for the first time.
-- Replace the deprecated JSON3.jl and StructTypes.jl dependencies with JSON.jl 1.x.
-  Parsed messages are now `JSON.Object{String,Any}` (same `obj.key` / `obj[:key]` /
-  `obj["key"]` access as before) with arrays as `Vector{Any}`. Request param types
-  are `JSON.@kwarg` structs, so absent optional fields take their declared defaults;
-  wire-key renames use JSON field tags and optional fields use `JSON.omit_null` /
-  `JSON.omit_empty`. JSON.jl keeps integral floats (`42.0`) as `Float64` and parses
-  integers beyond `Int64` exactly (`Int128`/`BigInt`) instead of as `Float64`.
-- MRTR `requestState` handler state is now validated as plain JSON data up front
-  (JSON.jl would otherwise stringify a `Function` or serialize arbitrary structs).
+- The precompile workload now covers the 2026-07-28 request path (`server/discover`,
+  the list methods, `tools/call`, `skills/list`, a skill file read) and the building
+  of a skill, from a folder and in memory. Before, a fresh server compiled these at
+  its first use: building one skill took about 2 s. A client that probes a stdio
+  server with `server/discover` and falls back to the legacy handshake when the
+  answer is slow (Claude Code does) then connected without skills.
 
 ## [0.7.0] - 2026-08-09
 
@@ -999,7 +1340,10 @@ sessions (`2024-11-05`…`2025-11-25`) remain fully compatible.
 - stdio transport
 - Basic protocol compliance
 
-[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.2...v0.7.3
+[0.7.2]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.6.0...v0.6.1
 [0.5.4]: https://github.com/JuliaSMLM/ModelContextProtocol.jl/compare/v0.5.3...v0.5.4

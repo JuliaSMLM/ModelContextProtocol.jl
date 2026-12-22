@@ -243,7 +243,7 @@
             )
             @test response.status == 400  # Bad request without session
         catch e
-            if e isa HTTP.ExceptionRequest.StatusError
+            if e isa HTTP.StatusError
                 @test e.response.status == 400
             else
                 # Unexpected error
@@ -265,10 +265,10 @@
                     "id" => 3
                 ))
             )
-            @test response.status == 401  # Unauthorized with wrong session
+            @test response.status == 404  # a session the server does not know: start a new one
         catch e
-            if e isa HTTP.ExceptionRequest.StatusError
-                @test e.response.status == 401
+            if e isa HTTP.StatusError
+                @test e.response.status == 404
             else
                 @test false
             end

@@ -1,6 +1,6 @@
 name = "ModelContextProtocol"
 uuid = "c58f755f-f2a7-4f48-bf29-4e9659b78499"
-version = "0.7.1-DEV"
+version = "0.8.0-DEV"
 authors = ["klidke@unm.edu"]
 
 [deps]
@@ -30,8 +30,8 @@ ModelContextProtocolStructTypesExt = "StructTypes"
 Base64 = "1"
 DataStructures = "0.18.20, 0.19"
 Dates = "1"
-HTTP = "1"
-JSON = "1.9"
+HTTP = "1.10, 2.13.5"
+JSON = "1.12"
 JWTs = "0.3, 1"
 Logging = "1"
 MacroTools = "0.5"
@@ -44,12 +44,14 @@ Sockets = "1"
 StructTypes = "1"
 URIs = "1"
 UUIDs = "1"
+YAML = "0.4"
 julia = "1.10"
 
 [extras]
 MbedTLS = "739be429-bea8-5141-9913-cc70e7f3736d"
 StructTypes = "856f2bd8-1eba-4b0a-8007-ebc267875bd4"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+YAML = "ddb6d928-2868-570f-bddf-ab3f9cf99eb6"
 
 [targets]
-test = ["MbedTLS", "StructTypes", "Test"]
+test = ["MbedTLS", "StructTypes", "Test", "YAML"]

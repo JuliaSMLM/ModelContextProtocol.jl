@@ -258,15 +258,16 @@ expired task still parked on client input and unwinds its waiters, so abandoned
 tasks cannot pin handler state forever. To distinguish expiry from a client
 cancel, check `task_cancelled(ctx)` — `true` only for the latter.
 
-The registered requests are frozen: each request's params are normalized into
-an owned plain-JSON snapshot at registration, so a key's content can never
-change across polls (the spec's key-stability rule) and the capability check
-binds to exactly what will be surfaced. Params must therefore be plain JSON
-data — nested dicts/vectors/tuples/sets of strings, numbers, booleans, and
-`nothing` (what `elicit_request` and friends naturally produce) — or this
-package's content types, resource contents, role constants, dates and UUIDs,
-which are stored in their wire form; anything else is rejected with an
-`ArgumentError`.
+The registered requests are frozen: each request's params are taken into an
+owned snapshot at registration, so a key's content can never change across polls
+(the spec's key-stability rule) and the capability check binds to exactly what
+will be surfaced. Plain JSON data (nested dicts/vectors/tuples/sets of strings,
+numbers, booleans, and `nothing`, what `elicit_request` and friends naturally
+produce) is copied; this package's content types, resource contents, role
+constants, dates and UUIDs are stored in their wire form; any other value JSON.jl
+can write (a struct, an enum) is stored as the JSON text it is written as at
+registration. A function, a number that is not finite, another package's content
+type, and a value JSON.jl cannot write are rejected with an `ArgumentError`.
 
 Before detachment there is no `inputRequests` surface: a handler that needs input
 to DECIDE (e.g. whether to proceed at all) returns [`InputRequired`](@ref) for
@@ -283,21 +284,29 @@ the MRTR round on the original request instead.
 task_await_input(ctx::RequestContext, request::InputRequest) =
     first(task_await_input(ctx, InputRequest[request]))
 
-# Closed-world freeze of a JSON value: only plain JSON data is accepted, and
-# the result is an OWNED value sharing no mutable state with the input —
-# containers rebuilt, strings snapshotted, big numbers duplicated, everything
-# else rejected. Deliberately a whitelist rather than deepcopy: Base documents
-# deepcopy passing some mutable types through by identity (e.g. Regex), and
-# custom types can specialize deepcopy_internal the same way — a closed set has
-# no such loophole. The scalar branches are equally closed: EXACT concrete
-# numeric types only (an accepted abstract Real could serialize differently on
-# every poll — a Ptr-backed isbits subtype demonstrates it), floats must be
-# finite (JSON.json rejects NaN/Inf, which would otherwise register a request no
-# tasks/get can ever serialize), and non-String strings are snapshotted through
-# OUR buffer (a custom subtype's String()/string() can return a byte-aliased
-# String). Numeric fidelity is exact (a JSON round-trip would reparse an
+# Freeze of a JSON value: the result is an OWNED value sharing no mutable state
+# with the input. Plain data is rebuilt: containers copied, strings snapshotted,
+# big numbers duplicated, this package's content types put in their wire form.
+# Any other value JSON.jl can write is written once and kept as that text. Not
+# deepcopy: Base documents deepcopy passing some mutable types through by identity
+# (e.g. Regex), and custom types can specialize deepcopy_internal the same way.
+# Floats must be finite (JSON.jl rejects NaN/Inf, which would otherwise register a
+# request no tasks/get can ever serialize), and non-String strings are
+# snapshotted through OUR buffer (a custom subtype's String()/string() can return
+# a byte-aliased String). Numeric fidelity is exact: the plain integer types are
+# kept as they are, and nothing is reparsed (a JSON round-trip would read an
 # integer beyond Int64, e.g. 10^30 in a schema `const`, as a lossy Float64).
 function _frozen_json(x)
+    # A dictionary, list or string type of a caller may have a mapping of its own; the
+    # types of Base and of JSON have none, and their parts are looked at one by one below
+    if x isa Union{AbstractDict,AbstractVector,AbstractSet,AbstractString} &&
+       !plain_container(x)
+        w = wire_value(x)
+        w isa OrderedDict && return _frozen_json(w)
+        w === x || return JSON.JSONText(wire_json(w))
+        y = Base.invokelatest(JSON.StructUtils.lower, JSON.JSONWriteStyle(), x)
+        y === x || return JSON.JSONText(wire_json(Lowered(y)))
+    end
     if x === nothing || x === missing || x isa Bool
         x
     elseif x isa String
@@ -312,7 +321,7 @@ function _frozen_json(x)
         # BigInt/BigFloat have mutable GMP/MPFR backing; Base owns this deepcopy
         x isa Union{BigInt,BigFloat} ? deepcopy(x) : x
     elseif x isa Union{AbstractDict,NamedTuple}
-        out = LittleDict{String,Any}()
+        out = OrderedDict{String,Any}()
         for (k, v) in pairs(x)
             out[_frozen_json_key(k)] = _frozen_json(v)
         end
@@ -323,7 +332,7 @@ function _frozen_json(x)
         # A package content type (a TextContent inside a sampling message) goes
         # out in the form the package sends everywhere else: base64 data,
         # `mimeType`, no null optional fields. What it holds (annotations,
-        # `_meta`) passes through this same closed check. The types are named:
+        # `_meta`) passes through this same check. The types are named:
         # another package's subtype, with a serializer of its own, is not taken
         _frozen_json(content2dict(x))
     elseif x isa Union{TextResourceContents,BlobResourceContents}
@@ -332,10 +341,26 @@ function _frozen_json(x)
         # Role constants, dates and UUIDs are written as strings: take that
         # string. They hold nothing a later change could reach
         _frozen_json(JSON.parse(JSON.json(x)))
-    else
+    elseif x isa Union{Function,Content,ResourceContents}
+        # A function has no JSON meaning, and a content type of another package is
+        # not taken: its fields are not its wire form
         throw(ArgumentError(
-            "value must be plain JSON data (dicts, vectors, " *
-            "strings, numbers, booleans, dates, UUIDs) or this package's content types; got $(typeof(x))"))
+            "input request params must be JSON data (dicts, vectors, strings, numbers, " *
+            "booleans, this package's content types, or any other value JSON.jl can " *
+            "write); got $(typeof(x))"))
+    else
+        # Any other value (a caller's struct or enum, a type with a StructTypes
+        # mapping, a Pair, a VersionNumber, a matrix), which an InputRequired has
+        # always taken, is fixed in the JSON text it is written as now. The text
+        # itself is kept and sent as it is: nothing the caller holds can change it,
+        # and parsing it back would turn an integer beyond Int64 into a Float64
+        json = try
+            wire_json(x)
+        catch
+            throw(ArgumentError(
+                "input request params hold a $(typeof(x)) that cannot be written as JSON"))
+        end
+        JSON.JSONText(json)
     end
 end
 
@@ -395,6 +420,8 @@ function task_await_input(ctx::RequestContext,
             record.status_message = "Waiting for client input."
         end
         record.last_updated_at = Dates.now(Dates.UTC)
+        # The client gets the full retention to answer, however long the task has run
+        restart_retention!(record, record.last_updated_at)
         # Fired even for a second parallel registration (status already
         # input_required): the observable inputRequests snapshot changed
         _fire_status_change(store, record)
@@ -543,28 +570,6 @@ function close_request_log_scope!()
 end
 
 """
-    safe_error_message(prefix::String, e) -> String
-
-Format an exception for an error message WITHOUT trusting its `show`/`showerror`
-methods: an exception whose display itself throws must not escape the error
-path it is being reported on (it would defeat every catch that interpolates
-`\$(e)` and, on the task-worker path, leave a delivered task non-terminal
-forever). Falls back to the exception's type name, then to a static string.
-"""
-function safe_error_message(prefix::String, e)::String
-    detail = try
-        sprint(showerror, e)
-    catch
-        try
-            string(typeof(e))
-        catch
-            "unrenderable exception"
-        end
-    end
-    string(prefix, ": ", detail)
-end
-
-"""
     spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                                 args::AbstractDict,
                                 tool_scopes::Vector{String}) -> HandlerResult
@@ -614,7 +619,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                 # glue — including an exception whose OWN display throws, which
                 # escapes execute_tool_call's catch through its message interpolation
                 ErrorInfo(code = ErrorCodes.INTERNAL_ERROR,
-                          message = safe_error_message("Tool execution failed", e))
+                          message = tool_failure_message(e))
             end
             record, create_delivered = lock(st.lock) do
                 st.closed = true
@@ -654,7 +659,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                         id = request_id,
                         error = ErrorInfo(
                             code = ErrorCodes.INTERNAL_ERROR,
-                            message = safe_error_message("Internal error", e)
+                            message = failure_message("Internal error", e)
                         )
                     ))
                 end
@@ -696,7 +701,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
             # snapshot ran (e.g. a display-throwing exception escaping every
             # formatting site), in which case the locals still read "no record"
             # for a task that was in fact created and delivered.
-            msg = safe_error_message("Internal error", e)
+            msg = failure_message("Internal error", e)
             rec, cd = lock(st.lock) do
                 st.closed = true
                 (st.record, st.create_delivered)

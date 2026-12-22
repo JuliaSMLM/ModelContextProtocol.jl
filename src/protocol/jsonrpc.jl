@@ -5,6 +5,9 @@ const REQUEST_PARAMS_MAP = Dict{String,Type}(
     "resources/list" => ListResourcesParams,
     "resources/read" => ReadResourceParams,
     "resources/templates/list" => ListResourceTemplatesParams,
+    "resources/directory/read" => ReadResourceDirectoryParams,
+    "skills/list" => ListSkillsParams,
+    "skills/get" => GetSkillParams,
     "resources/subscribe" => SubscribeParams,
     "resources/unsubscribe" => UnsubscribeParams,
     "subscriptions/listen" => SubscriptionsListenParams,
@@ -69,52 +72,59 @@ The constructor defaults remain for Julia callers.
 - `Union{String,Nothing}`: A description of the mismatch, or `nothing` when the shape fits
 """
 function json_shape_error(@nospecialize(T::Type), @nospecialize(x), path::String)::Union{String,Nothing}
+    problem = json_shape_problem(T, x)
+    problem === nothing ? nothing : describe(problem, path)
+end
+
+function json_shape_problem(@nospecialize(T::Type), @nospecialize(x))::Union{JSONProblem,Nothing}
     T === Any && return nothing
     if T isa Union
         x === nothing && Nothing <: T && return nothing
         alternatives = [S for S in Base.uniontypes(T) if S !== Nothing]
-        errors = [json_shape_error(S, x, path) for S in alternatives]
-        any(isnothing, errors) && return nothing
+        problems = [json_shape_problem(S, x) for S in alternatives]
+        any(isnothing, problems) && return nothing
         # An optional field has one alternative besides null: its own message is the precise one
-        return length(errors) == 1 ? errors[1] : "$path has the wrong type ($(json_kind(x)))"
+        return length(problems) == 1 ? problems[1] : JSONProblem("has the wrong type ($(json_kind(x)))")
     end
-    T === Nothing && return x === nothing ? nothing : "$path must be null, got $(json_kind(x))"
-    if T <: AbstractString
-        x isa AbstractString || return "$path must be a string, got $(json_kind(x))"
+    must_be(what) = JSONProblem("must be $what, got $(json_kind(x))")
+    if T === Nothing
+        x === nothing || return must_be("null")
+    elseif T <: AbstractString
+        x isa AbstractString || return must_be("a string")
     elseif T <: Bool
-        x isa Bool || return "$path must be a boolean, got $(json_kind(x))"
+        x isa Bool || return must_be("a boolean")
     elseif T <: Number
-        (x isa Number && !(x isa Bool)) || return "$path must be a number, got $(json_kind(x))"
+        (x isa Number && !(x isa Bool)) || return must_be("a number")
     elseif T <: AbstractDict
-        x isa AbstractDict || return "$path must be an object, got $(json_kind(x))"
+        x isa AbstractDict || return must_be("an object")
         V = valtype(T)
         for (k, v) in pairs(x)
-            err = json_shape_error(V, v, "$path.$k")
-            err === nothing || return err
+            problem = json_shape_problem(V, v)
+            problem === nothing || return inside(problem, String(k))
         end
     elseif T <: AbstractVector
-        x isa AbstractVector || return "$path must be an array, got $(json_kind(x))"
+        x isa AbstractVector || return must_be("an array")
         E = eltype(T)
         for (i, v) in enumerate(x)
-            err = json_shape_error(E, v, "$path[$i]")
-            err === nothing || return err
+            problem = json_shape_problem(E, v)
+            problem === nothing || return inside(problem, i)
         end
     elseif isstructtype(T) && isconcretetype(T)
-        x isa AbstractDict || return "$path must be an object, got $(json_kind(x))"
+        x isa AbstractDict || return must_be("an object")
         for i in 1:fieldcount(T)
             key = String(fieldname(T, i))
             FT = fieldtype(T, i)
             value = get(x, key, nothing)
             if value === nothing
                 # Absent or null: allowed only where the field may hold nothing, as StructTypes required
-                Nothing <: FT || return "$path.$key is required"
+                Nothing <: FT || return inside(JSONProblem("is required"), key)
                 continue
             end
-            err = json_shape_error(FT, value, "$path.$key")
-            err === nothing || return err
+            problem = json_shape_problem(FT, value)
+            problem === nothing || return inside(problem, key)
         end
     end
-    return nothing
+    nothing
 end
 
 """
@@ -156,40 +166,6 @@ function error_reply_id(@nospecialize(x))::Union{RequestId,Nothing}
 end
 
 """
-    invalid_utf8_path(x, path::String="") -> Union{String,Nothing}
-
-Find a string in a parsed JSON value that is not valid UTF-8.
-JSON.jl decodes an unpaired surrogate escape such as `"\\uD800"` into such a string, where JSON3 refused it.
-Left in, it reaches handlers and makes the response invalid UTF-8.
-
-# Arguments
-- `x`: A value produced by `JSON.parse`
-- `path::String`: The location of `x`, for the description
-
-# Returns
-- `Union{String,Nothing}`: Where the first invalid string is, or `nothing` when every string is valid
-"""
-function invalid_utf8_path(@nospecialize(x), path::String = "")::Union{String,Nothing}
-    if x isa AbstractString
-        return isvalid(x) ? nothing : (isempty(path) ? "the message" : path)
-    elseif x isa AbstractDict
-        for (k, v) in x
-            key = String(k)
-            # The key is not echoed into the description: an invalid string must not reach the response
-            isvalid(key) || return isempty(path) ? "a top-level key" : "a key in $path"
-            found = invalid_utf8_path(v, isempty(path) ? key : "$path.$key")
-            found === nothing || return found
-        end
-    elseif x isa AbstractVector
-        for (i, v) in enumerate(x)
-            found = invalid_utf8_path(v, "$path[$i]")
-            found === nothing || return found
-        end
-    end
-    return nothing
-end
-
-"""
     construct_params(T::Type, params) -> T
 
 Construct request params of type `T` from the parsed JSON object `params`, after checking its shape.
@@ -207,7 +183,7 @@ Construct request params of type `T` from the parsed JSON object `params`, after
 function construct_params(@nospecialize(T::Type), params)
     err = json_shape_error(T, params, "params")
     err === nothing || throw(ArgumentError(err))
-    return JSON.parse(JSON.json(params), T)
+    return JSON.StructUtils.make(T, params)
 end
 
 """
@@ -247,7 +223,7 @@ function parse_message(json::String)::MCPMessage
             id = nothing,
             error = ErrorInfo(
                 code = ErrorCodes.PARSE_ERROR,
-                message = "Invalid JSON: $(e)"
+                message = "Invalid JSON"
             )
         )
     end
@@ -274,17 +250,16 @@ function parse_message(json::String)::MCPMessage
         )
     end
     
-    # A string that is not valid UTF-8 (from an unpaired surrogate escape) is refused before any handler sees it, with the id kept when the id itself is usable.
-    bad_string = invalid_utf8_path(raw)
-    if bad_string !== nothing
-        return JSONRPCError(
-            id = error_reply_id(get(raw, "id", nothing)),
-            error = ErrorInfo(
-                code = ErrorCodes.INTERNAL_ERROR,
-                message = "Error parsing message: $(bad_string) is not valid UTF-8 (an unpaired surrogate escape)"
-            )
-        )
+    # Text that is not UTF-8 and numbers out of range are refused before any handler sees
+    # them, with the id kept when the id itself is usable
+    plain = plain_json(raw)
+    if plain isa JSONProblem
+        id = error_reply_id(get(raw, "id", nothing))
+        return JSONRPCError(id = id, error = endswith(plain.what, "UTF-8") ?
+            ErrorInfo(code = ErrorCodes.INTERNAL_ERROR, message = "Error parsing message: " * describe(plain)) :
+            ErrorInfo(code = ErrorCodes.PARSE_ERROR, message = "Invalid JSON: " * describe(plain)))
     end
+    raw = plain
 
     # Validate basic JSON-RPC structure
     if !haskey(raw, :jsonrpc) || raw.jsonrpc != "2.0"
@@ -324,7 +299,7 @@ function parse_message(json::String)::MCPMessage
             id = error_reply_id(get(raw, :id, nothing)),
             error = ErrorInfo(
                 code = ErrorCodes.INTERNAL_ERROR,
-                message = "Error parsing message: $(e)"
+                message = failure_message("Error parsing message", e)
             )
         )
     end
@@ -348,11 +323,12 @@ function parse_request(raw::JSON.Object)::Request
     # send_progress) and the modern-era (2026-07-28+) per-request protocol fields.
     # A present io.modelcontextprotocol/protocolVersion STRING marks the request as
     # modern-era and routes it through handle_modern_request. All _meta values are
-    # attacker-controlled: a non-object _meta is ignored, non-string versions are
-    # treated as absent, and the capability/info objects are kept as raw parsed
-    # views (no re-encoding copy).
+    # attacker-controlled: a non-object _meta is ignored, a version that is present
+    # but not a string is recorded as such (dispatch answers -32602), and the
+    # capability/info objects are kept as raw parsed views (no re-encoding copy).
     progress_token = nothing
     protocol_version = nothing
+    has_protocol_version = false
     client_capabilities = nothing
     client_info = nothing
     log_level = nothing
@@ -361,9 +337,10 @@ function parse_request(raw::JSON.Object)::Request
         meta = raw.params._meta
         if meta isa JSON.Object
             if haskey(meta, :progressToken)
-                progress_token = json_id(meta.progressToken)
+                progress_token = meta.progressToken
             end
             if haskey(meta, Symbol(META_PROTOCOL_VERSION))
+                has_protocol_version = true
                 v = meta[Symbol(META_PROTOCOL_VERSION)]
                 v isa AbstractString && (protocol_version = String(v))
             end
@@ -402,12 +379,13 @@ function parse_request(raw::JSON.Object)::Request
         has_request_state = haskey(raw.params, :requestState)
         rs = get(raw.params, :requestState, nothing)
         rs isa AbstractString && (request_state = String(rs))
-        params_digest = canonical_json_digest(LittleDict{String,Any}(
+        params_digest = canonical_json_digest(OrderedDict{String,Any}(
             String(k) => v for (k, v) in pairs(raw.params)
             if !(k in ("_meta", "inputResponses", "requestState"))))
     end
 
     params_type = get_params_type(method)
+    params_invalid = false
     typed_params = if !isnothing(params_type) && haskey(raw, :params) && raw.params isa JSON.Object
         if isempty(raw.params)
             # Construct default instance instead of nothing. A type with required
@@ -419,8 +397,11 @@ function parse_request(raw::JSON.Object)::Request
             catch
                 nothing
             end
-        elseif protocol_version !== nothing || method == "completion/complete"
-            # Modern-era requests — and completion/complete in EITHER era, whose
+        elseif protocol_version !== nothing || has_protocol_version ||
+               method == "completion/complete" ||
+               method in ("skills/list", "skills/get", "resources/directory/read")
+            # Modern-era requests — and completion/complete and the Skills
+            # extension methods in EITHER era, whose
             # legacy dispatch has an isa guard answering -32602: typed-param
             # failures must not abort parsing with a raw exception, the era
             # handler owns validation. Other legacy methods deliberately keep the
@@ -430,6 +411,7 @@ function parse_request(raw::JSON.Object)::Request
             try
                 construct_params(params_type, raw.params)
             catch
+                params_invalid = true
                 nothing
             end
         else
@@ -438,14 +420,26 @@ function parse_request(raw::JSON.Object)::Request
     else
         nothing
     end
+    # The Skills extension's methods: params that are present must be an object,
+    # and a present cursor a string (the wire type is an optional string, so an
+    # explicit null is not "no cursor"). Recorded so that dispatch answers -32602
+    # instead of treating unreadable params as absent
+    if method in ("skills/list", "skills/get", "resources/directory/read") && haskey(raw, :params)
+        if !(raw.params isa JSON.Object) ||
+           (haskey(raw.params, :cursor) && !(raw.params[:cursor] isa AbstractString))
+            typed_params = nothing
+            params_invalid = true
+        end
+    end
 
     JSONRPCRequest(
-        id = json_id(raw.id),
+        id = raw.id,
         method = method,
         params = typed_params,
         meta = RequestMeta(
             progress_token = progress_token,
             protocol_version = protocol_version,
+            has_protocol_version = has_protocol_version,
             client_capabilities = client_capabilities,
             client_info = client_info,
             log_level = log_level,
@@ -454,7 +448,8 @@ function parse_request(raw::JSON.Object)::Request
             request_state = request_state,
             has_input_responses = has_input_responses,
             has_request_state = has_request_state,
-            params_digest = params_digest
+            params_digest = params_digest,
+            params_invalid = params_invalid
         )
     )
 end
@@ -514,17 +509,17 @@ Parse a successful JSON-RPC response object into a typed Response struct.
 - `Response`: A JSONRPCResponse with properly typed result if possible, or JSONRPCError if parsing fails
 """
 function parse_success_response(raw::JSON.Object)::Response
-    result_type = get_result_type(json_id(raw.id))
+    result_type = get_result_type(raw.id)
     
     typed_result = if result_type !== nothing
         try
             JSON.parse(JSON.json(raw.result), result_type)
         catch e
             return JSONRPCError(
-                id = json_id(raw.id),
+                id = raw.id,
                 error = ErrorInfo(
                     code = ErrorCodes.INTERNAL_ERROR,
-                    message = "Failed to parse result: $(e)"
+                    message = failure_message("Failed to parse result", e)
                 )
             )
         end
@@ -533,7 +528,7 @@ function parse_success_response(raw::JSON.Object)::Response
     end
     
     JSONRPCResponse(
-        id = json_id(raw.id),
+        id = raw.id,
         result = typed_result
     )
 end
@@ -551,7 +546,7 @@ Parse a JSON-RPC error response object into a typed Response struct.
 """
 function parse_error_response(raw::JSON.Object)::Response
     JSONRPCError(
-        id = json_id(raw.id),
+        id = raw.id,
         error = JSON.parse(JSON.json(raw.error), ErrorInfo)
     )
 end
@@ -565,9 +560,12 @@ Serialize an MCP message object into a JSON-RPC compliant string.
 - `msg::MCPMessage`: The message object to serialize (Request, Response, Notification, or Error)
 
 # Returns
-- `String`: A JSON string representation of the message following the JSON-RPC 2.0 specification
+- `String`: A JSON string representation of the message following the JSON-RPC 2.0
+  specification, in valid UTF-8 (see `valid_utf8`)
 """
-function serialize_message(msg::MCPMessage)::String
+serialize_message(msg::MCPMessage)::String = valid_utf8(message_json(msg))
+
+function message_json(msg::MCPMessage)::String
     if msg isa JSONRPCRequest
         dict = LittleDict{String,Any}(
             "jsonrpc" => "2.0",

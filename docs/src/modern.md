@@ -128,7 +128,9 @@ in its per-request capabilities, and the handler decides —
 [`task_detach`](@ref) hands the running call off to a background task and
 immediately answers with a flat `CreateTaskResult`; the handler's eventual
 return value (or thrown error) becomes the task's terminal state, observable
-via `tasks/get` (results inlined; there is no `tasks/result`):
+via `tasks/get` (results inlined; there is no `tasks/result`) for the task's `ttl_ms`
+after it finishes (`task_detach(ctx; ttl_ms = ...)`: five minutes unless given, at most an
+hour), however long it ran:
 
 ```julia
 slow = MCPTool(
@@ -171,13 +173,17 @@ confirm = MCPTool(
     handler = (args, ctx) -> begin
         task_detach(ctx)
         resp = task_await_input(ctx, elicit_request("Really delete $(args["filename"])?"))
-        TextContent(text = "done")
+        # The user may decline or dismiss the question
+        get(resp, "action", "") == "accept" || return TextContent(text = "not deleted")
+        # ... delete the file ...
+        TextContent(text = "deleted")
     end)
 ```
 
-Request params are frozen at registration (plain JSON data, plus this package's
-content types, role constants, dates and UUIDs, sent in their wire form), a task
-whose ttl elapses while parked is failed and its waiters unwound, and
+Request params are frozen at registration (plain JSON data is copied; this package's
+content types are put in their wire form; any other value JSON.jl can write is taken
+as the JSON text it is written as at that moment), a task
+whose client does not answer within that time is failed and its waiters unwound, and
 cancellation unwinds the handler with [`TaskCancelledException`](@ref)
 (distinguish expiry from a client cancel via `task_cancelled(ctx)`).
 Returning `InputRequired` *before* detaching runs the normal MRTR round, so a
@@ -236,6 +242,8 @@ chains.
 `logging/setLevel` does not exist in the modern era. A request opts into
 `notifications/message` delivery by setting
 `io.modelcontextprotocol/logLevel` in its `_meta`; records at or above that
-level are delivered on that request's own response stream only — including
-`debug` records below the operator's installed level — and requests without
-the opt-in receive none.
+level are delivered on that request's own response stream only, and requests
+without the opt-in receive none. `debug` records below the operator's installed
+level are included when they come from the server author's own code or are this
+package's request log; those of the libraries the server loads stay in the
+server's log.
