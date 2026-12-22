@@ -1191,8 +1191,8 @@ long_tool = MCPTool(
 - Security: with HTTP auth enabled, tasks are bound to the authenticated principal;
   `tasks/list` is withheld on unauthenticated HTTP (requestors are unidentifiable);
   task ids are cryptographically random
-- Optional `notifications/tasks/status` are emitted on terminal transitions (stdout
-  for stdio, SSE stream for HTTP)
+- Optional `notifications/tasks/status` are emitted on terminal transitions on stdio;
+  over HTTP a background task pushes nothing (poll `tasks/get`)
 
 ### Modern era (SEP-2663, tasks extension)
 
@@ -1236,10 +1236,13 @@ confirming_tool = MCPTool(
         task_detach(ctx)
         resp = task_await_input(ctx, elicit_request("Really delete $(args["filename"])?"))
         # resp is the client's response value ({action, content, ...} for elicitation);
-        # a vector of requests parks them all at once and returns responses in order
-        TextContent(text = "done")
+        # a vector of requests parks them all at once and returns responses in order.
+        # The user may decline or dismiss the question: check before acting
+        get(resp, "action", "") == "accept" || return TextContent(text = "not deleted")
+        # ... delete the file ...
+        TextContent(text = "deleted")
     end,
-    task_support = :optional
+    task_support = :required    # the question needs a client that can answer it
 )
 ```
 
@@ -1584,7 +1587,8 @@ RFC 7662 remote introspection — for opaque tokens that cannot be validated loc
 Requires `OAuthConfig(introspection_endpoint = ...)`.
 
 ```julia
-GitHubOAuthValidator(; cache_ttl_seconds::Int = 300)
+GitHubOAuthValidator(; cache_ttl_seconds::Int = 300,
+    client_id = nothing, client_secret = nothing)      # your GitHub application: only its tokens are accepted
 SimpleTokenValidator()   # also SimpleTokenValidator(::Dict{String,AuthenticatedUser})
 ```
 
@@ -1609,7 +1613,8 @@ create_github_auth(;
     allowed_users::Union{Vector{String},Set{String}} = String[],  # empty = any authenticated user
     required_org::Union{String,Nothing} = nothing,     # require org membership
     cache_ttl_seconds::Int = 300,
-    case_insensitive_allowlist::Bool = true) -> AuthMiddleware
+    case_insensitive_allowlist::Bool = true,
+    client_id = nothing, client_secret = nothing) -> AuthMiddleware   # pass both: see GitHubOAuthValidator
 
 disable_auth() -> AuthMiddleware                       # dev/testing: everything passes as anonymous
 ```
@@ -1801,9 +1806,9 @@ dict = content2dict(embedded)
 
 A context-aware handler reports progress on a long operation with `send_progress`,
 which emits `notifications/progress` on the transport-appropriate channel: stdout
-for stdio; on HTTP, a synchronous handler's notifications ride the calling
-request's own POST SSE stream, while a legacy background-task execution (which has
-no request route) falls back to the standalone GET SSE notification stream.
+for stdio; on HTTP, the calling request's own POST SSE stream, also when it is called
+from a Julia task the handler started. A legacy background-task execution has no
+request stream, so over HTTP it sends none.
 
 ```julia
 send_progress(ctx, progress::Real; total = nothing, message = nothing) -> Bool
@@ -1813,8 +1818,9 @@ send_progress(ctx, progress::Real; total = nothing, message = nothing) -> Bool
 - Send an increasing `progress`; add `total` for a determinate bar and `message` for a
   status line
 - Returns `false` and does nothing when the client sent no `progressToken`, when the
-  server has no transport, or on a detachable modern-era task call (tasks do not carry
-  progress notifications) — so it is always safe to call unconditionally. A `true`
+  server has no transport, on a detachable modern-era task call (tasks do not carry
+  progress notifications), in a legacy background task over HTTP, or over HTTP once the
+  request has been answered — so it is always safe to call unconditionally. A `true`
   return means the notification was handed to the transport, not that the client
   received it (a disconnected HTTP peer drops it silently).
 
@@ -2525,9 +2531,8 @@ Julia uses Just-In-Time compilation, which means:
   Julia task, leaving the loop free for polls, cancels, and other clients
 - **Notifications flow while requests are in flight**: `send_progress` and
   subscription notifications reach the client without waiting for the response.
-  On HTTP, progress rides the calling request's own POST SSE stream when the
-  sender has one (synchronous handlers) and falls back to the standalone GET
-  stream (legacy background-task executions); `subscriptions/listen`
+  On HTTP, progress rides the calling request's own POST SSE stream and no other
+  (a legacy background task sends none); `subscriptions/listen`
   notifications always travel on the listen stream's own captured POST route,
   wherever they originate
 
@@ -2745,7 +2750,10 @@ handler = function(params)
     # Normal processing
 end
 
-# Pattern 2: Let exceptions propagate (caught by framework)
+# Pattern 2: Let exceptions propagate (caught by framework). The client is sent the
+# text of error("..."), ArgumentError and a failed @assert; of any other exception it
+# is sent only the type name, because the exception can hold the server's own values.
+# The full exception goes to the server's log (stderr).
 handler = function(params)
     # This will be caught and converted to error response
     @assert haskey(params, "required") "Missing required parameter"
@@ -2759,7 +2767,8 @@ handler = function(params)
     catch e
         @error "Tool failed" exception=(e, catch_backtrace())
         return CallToolResult(
-            content = [Dict("type" => "text", "text" => "Operation failed: $(string(e))")],
+            # Do not send string(e): an exception can hold keys and connection settings
+            content = [Dict("type" => "text", "text" => "Operation failed")],
             is_error = true
         )
     end

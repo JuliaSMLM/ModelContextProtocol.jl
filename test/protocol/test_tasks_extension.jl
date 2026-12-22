@@ -134,7 +134,8 @@ _ext_tools() = [
         w = lock(store.lock) do
             ModelContextProtocol.ext_task_wire(ext; detailed=true)
         end
-        @test w["ttlMs"] == store.default_ttl_ms && w["pollIntervalMs"] == store.poll_interval_ms
+        # The ttl counts from creation, so finishing adds the time the task ran
+        @test w["ttlMs"] >= store.default_ttl_ms && w["pollIntervalMs"] == store.poll_interval_ms
         @test !haskey(w, "ttl") && !haskey(w, "pollInterval")
         @test w["result"]["isError"] == true
         @test occursin(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$", w["createdAt"])
@@ -822,9 +823,10 @@ _ext_tools() = [
         @test _ext_wait_for(() -> unblocked[])
         @test saw_client_cancel[] == false
 
-        # The failed record is terminal AND expired, so post-expiry polls observe
-        # task-not-found — the same as any expired task
-        @test _ext_get(server, state, tid)["error"]["code"] == -32602
+        # A client that comes back late learns that the task failed, for the granted
+        # time; after that it is gone like any expired task
+        @test _ext_get(server, state, tid)["result"]["status"] == "failed"
+        @test _ext_wait_for(() -> haskey(_ext_get(server, state, tid), "error"))
     end
 
     @testset "frozen params preserve numeric fidelity (Codex r2 W2)" begin

@@ -12,6 +12,7 @@ This is deliberately a real external process (no PythonCall / CondaPkg), so the
 Julia test can orchestrate it as a subprocess and assert on its exit code.
 """
 import asyncio
+import os
 import sys
 import traceback
 
@@ -19,12 +20,19 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+def field(result, snake, camel):
+    """A result's field, by its name in version 2 of the library or in version 1."""
+    return getattr(result, snake) if hasattr(result, snake) else getattr(result, camel)
+
+
 async def run(server_cmd, server_args):
-    params = StdioServerParameters(command=server_cmd, args=server_args)
+    # The library passes on only a few variables by itself; Julia needs its own
+    # (JULIA_DEPOT_PATH) to find the packages
+    params = StdioServerParameters(command=server_cmd, args=server_args, env=dict(os.environ))
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             init = await session.initialize()
-            print(f"[py] initialized: protocol={getattr(init, 'protocolVersion', '?')}")
+            print(f"[py] initialized: protocol={field(init, 'protocol_version', 'protocolVersion')}")
 
             tools = await session.list_tools()
             names = [t.name for t in tools.tools]
@@ -33,8 +41,8 @@ async def run(server_cmd, server_args):
 
             result = await session.call_tool("echo", {"text": "Hello from Python!"})
             texts = [c.text for c in result.content if getattr(c, "type", None) == "text"]
-            print(f"[py] tools/call echo -> {texts} (isError={result.isError})")
-            assert not result.isError, "echo unexpectedly returned isError=true"
+            print(f"[py] tools/call echo -> {texts} (isError={field(result, 'is_error', 'isError')})")
+            assert not field(result, 'is_error', 'isError'), "echo unexpectedly returned isError=true"
             assert any("Hello from Python!" in t for t in texts), \
                 f"echo did not round-trip the argument: {texts}"
 
@@ -59,7 +67,7 @@ async def run(server_cmd, server_args):
             # isError result or a raised McpError) rather than a silent success.
             try:
                 err = await session.call_tool("does_not_exist", {})
-                assert err.isError, "unknown tool should return isError=true"
+                assert field(err, 'is_error', 'isError'), "unknown tool should return isError=true"
                 print("[py] tools/call unknown -> isError result (ok)")
             except Exception as e:  # noqa: BLE001
                 print(f"[py] tools/call unknown -> raised {type(e).__name__} (ok)")

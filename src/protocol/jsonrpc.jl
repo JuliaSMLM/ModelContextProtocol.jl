@@ -409,9 +409,12 @@ Serialize an MCP message object into a JSON-RPC compliant string.
 - `msg::MCPMessage`: The message object to serialize (Request, Response, Notification, or Error)
 
 # Returns
-- `String`: A JSON string representation of the message following the JSON-RPC 2.0 specification
+- `String`: A JSON string representation of the message following the JSON-RPC 2.0
+  specification, in valid UTF-8 (see `valid_utf8`)
 """
-function serialize_message(msg::MCPMessage)::String
+serialize_message(msg::MCPMessage)::String = valid_utf8(message_json(msg))
+
+function message_json(msg::MCPMessage)::String
     if msg isa JSONRPCRequest
         dict = LittleDict{String,Any}(
             "jsonrpc" => "2.0",

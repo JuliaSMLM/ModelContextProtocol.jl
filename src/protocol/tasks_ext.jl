@@ -427,6 +427,8 @@ function task_await_input(ctx::RequestContext,
             record.status_message = "Waiting for client input."
         end
         record.last_updated_at = Dates.now(Dates.UTC)
+        # The client gets the full retention to answer, however long the task has run
+        restart_retention!(record, record.last_updated_at)
         # Fired even for a second parallel registration (status already
         # input_required): the observable inputRequests snapshot changed
         _fire_status_change(store, record)
@@ -575,28 +577,6 @@ function close_request_log_scope!()
 end
 
 """
-    safe_error_message(prefix::String, e) -> String
-
-Format an exception for an error message WITHOUT trusting its `show`/`showerror`
-methods: an exception whose display itself throws must not escape the error
-path it is being reported on (it would defeat every catch that interpolates
-`\$(e)` and, on the task-worker path, leave a delivered task non-terminal
-forever). Falls back to the exception's type name, then to a static string.
-"""
-function safe_error_message(prefix::String, e)::String
-    detail = try
-        sprint(showerror, e)
-    catch
-        try
-            string(typeof(e))
-        catch
-            "unrenderable exception"
-        end
-    end
-    string(prefix, ": ", detail)
-end
-
-"""
     spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                                 args::AbstractDict,
                                 tool_scopes::Vector{String}) -> HandlerResult
@@ -646,7 +626,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                 # glue — including an exception whose OWN display throws, which
                 # escapes execute_tool_call's catch through its message interpolation
                 ErrorInfo(code = ErrorCodes.INTERNAL_ERROR,
-                          message = safe_error_message("Tool execution failed", e))
+                          message = tool_failure_message(e))
             end
             record, create_delivered = lock(st.lock) do
                 st.closed = true
@@ -686,7 +666,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
                         id = request_id,
                         error = ErrorInfo(
                             code = ErrorCodes.INTERNAL_ERROR,
-                            message = safe_error_message("Internal error", e)
+                            message = failure_message("Internal error", e)
                         )
                     ))
                 end
@@ -728,7 +708,7 @@ function spawn_detachable_tool_call!(ctx::RequestContext, tool::MCPTool,
             # snapshot ran (e.g. a display-throwing exception escaping every
             # formatting site), in which case the locals still read "no record"
             # for a task that was in fact created and delivered.
-            msg = safe_error_message("Internal error", e)
+            msg = failure_message("Internal error", e)
             rec, cd = lock(st.lock) do
                 st.closed = true
                 (st.record, st.create_delivered)
