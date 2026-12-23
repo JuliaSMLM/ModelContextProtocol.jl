@@ -113,7 +113,7 @@ handler-provided `_meta`).
 The known handler result types are re-shaped WITHOUT a JSON round-trip, so values
 travel by reference — no numeric precision loss (Int64 above 2^53 survives) and no
 extra copies of base64 payloads. Only unknown result types fall back to an untyped
-JSON3 round-trip (which preserves Int64, unlike a `Dict{String,Any}`-typed read).
+JSON round-trip (which preserves Int64, unlike a `Dict{String,Any}`-typed read).
 
 # Arguments
 - `response::JSONRPCResponse`: The handler's response
@@ -128,12 +128,12 @@ function modern_result_envelope(response::JSONRPCResponse, server::Server)::JSON
     envelope = if result isa AbstractDict
         # Shallow copy; values by reference
         d = LittleDict{String,Any}()
-        for (k, v) in result
+        for (k, v) in wire_entries(result)
             d[String(k)] = v
         end
         d
     elseif result isa CallToolResult
-        # Mirror the StructTypes wire contract (names + omitempties) by hand
+        # Mirror the JSON wire contract (field-tag names + omit_null) by hand
         d = LittleDict{String,Any}("content" => result.content, "isError" => result.is_error)
         result.structured_content !== nothing && (d["structuredContent"] = result.structured_content)
         result._meta !== nothing && (d["_meta"] = result._meta)
@@ -141,9 +141,9 @@ function modern_result_envelope(response::JSONRPCResponse, server::Server)::JSON
     elseif result isa ReadResourceResult
         LittleDict{String,Any}("contents" => result.contents)
     else
-        # Unknown result type: one untyped round-trip (JSON3.Object keeps Int64;
+        # Unknown result type: one untyped round-trip (JSON.Object keeps Int64;
         # a Dict{String,Any}-typed read would coerce numbers to Float64)
-        obj = read_json(JSON3.write(result))
+        obj = JSON.parse(wire_json(result))
         d = LittleDict{String,Any}()
         for (k, v) in pairs(obj)
             d[String(k)] = v
@@ -160,7 +160,7 @@ function modern_result_envelope(response::JSONRPCResponse, server::Server)::JSON
     merged = LittleDict{String,Any}()
     meta = get(envelope, "_meta", nothing)
     if meta isa AbstractDict
-        for (k, v) in meta
+        for (k, v) in wire_entries(meta)
             merged[String(k)] = v
         end
     elseif meta !== nothing

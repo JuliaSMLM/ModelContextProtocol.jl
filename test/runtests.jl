@@ -1,11 +1,12 @@
 using Test
 using ModelContextProtocol
-using JSON3, URIs, DataStructures, Logging, Base64, HTTP, Dates
+using JSON, URIs, DataStructures, Logging, Base64, HTTP, Dates
 using Sockets: Sockets
 using OrderedCollections: LittleDict
 using SHA: sha256  # digest checks in the Skills tests
 import YAML  # test-only: a real YAML parser reads the SKILL.md headers the package writes
 import MbedTLS  # test-only: RS256 fixture signing (sign_rs256_fixture in test/auth/test_auth.jl)
+import StructTypes  # test-only: loads ModelContextProtocolStructTypesExt (test/utils/serialization.jl)
 
 # Only import internals that are actually needed for specific tests
 using ModelContextProtocol: ServerState, process_message  # For backward compat tests
@@ -72,6 +73,7 @@ ModelContextProtocol.validate_token(::ThrowingValidator, token::AbstractString,
     include("protocol/test_review_defects_2.jl")
     include("protocol/test_failures_and_secrets.jl")
     include("protocol/test_calls_and_results.jl")
+    include("protocol/test_handler_values.jl")
     include("protocol/test_message_routes.jl")
     include("utils/serialization.jl")
     include("utils/logging.jl")

@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (breaking)
+
+JSON.jl (1.12 or later) replaces JSON3.jl, which is deprecated, and StructTypes.jl is an
+optional dependency. This changes what a handler receives and how its results are written.
+
+What a handler receives:
+
+- An object in a tool's arguments is a `JSON.Object`. `obj.key`, `obj[:key]`, `obj["key"]`,
+  `haskey` and `get(obj, :key, default)` work as before. Its keys are `String` and not
+  `Symbol` when it is iterated: `k == :a` becomes `k == "a"`, and `Dict{Symbol,Any}(obj)`
+  becomes `Dict(Symbol(k) => v for (k, v) in obj)`. The forms of `get` with a type, such as
+  `get(obj, Int, :key)`, are gone. `copy(obj)` shares the values inside; use `deepcopy` for a
+  copy to change. It looks a key up from the start each time: for one with thousands of
+  keys, make a `Dict(obj)` first.
+- An array is a `Vector{Any}`, also when it holds only numbers, so a method for
+  `AbstractVector{<:Real}` no longer takes it: convert it first, as in
+  `Float64.(args["values"])`.
+- Numbers are read as before: `10.0` is the integer `10`, wherever it stands. One exception:
+  a whole number inside a list or object that follows a decimal number in a list, as in
+  `[1.5, {"a": 1}]`, stays an integer; it became a `Float64`. A request that holds one and
+  waits for its user's answer while the server is updated has to be started again.
+
+How a result is written:
+
+- A matrix is a list of its columns and not one flat list, a rational number
+  `{"num":3,"den":4}` and not a decimal number, a vector of pairs one object and not a list
+  of objects, a regular expression its pattern without `r"` and flags, `Some(x)` an object
+  with `value`, an array of no dimensions its element, and a function its name and not an
+  error.
+- A `DateTime` has no fraction when it has no milliseconds and otherwise three digits, and a
+  `Time` keeps its microseconds and nanoseconds.
+- The keys of a `Dict` are written in alphabetical order.
+- The key of a dictionary must be text, a symbol, a number, a date or an enum. Others, such
+  as `missing` or `Day(1)`, are an error: write `string(key)`.
+- A type of yours says how it is written with `JSON.lower` or JSON.jl's field tags. A
+  StructTypes mapping (`lower`, `names`, `excludes`, `omitempties`, a date format) still
+  works when StructTypes is loaded, wherever the value sits in a result; a `JSON.lower` for
+  the type comes before it. A type mapped to `JSON3.RawType` is an error until it has one:
+  `JSON.lower(x::MyType) = JSON.JSONText(text)`. JSON.jl does not ask a `JSON.lower(x)` of
+  a list, an enum or a date type: write `JSON.StructUtils.lower(::JSON.JSONStyle, x::MyType)`. `JSON3.tostring` is not used any more.
+- A type for which JSON.jl or its own package has a rule is written by it: a `DataFrame` is
+  its columns, and a quantity with a unit is text. A field that is not assigned is `null`.
+  A number type of yours that is not a `Real` needs a `JSON.lower` or a `Float64` method.
+- One of this package's content types kept as a handler's state between two requests comes
+  back in the form a client gets it, with `mimeType` and base64 data.
+
+What a client's message may hold:
+
+- A name given twice in one object counts once, with its last value.
+- Text that is not UTF-8, a required parameter that is missing or of the wrong kind, and
+  values nested more than 512 deep are refused before a handler runs; the first two say
+  where. So are numbers JSON does not allow, such as `01`, and text after the message.
+
+### Fixed
+
+- A log record that holds a value whose StructTypes mapping excludes a field no longer shows
+  a client that field. A field hidden only by `JSON.lower` or a field tag is still shown.
+- A string type that masks its text was sent unmasked when a tool, a resource, a prompt, a
+  completion or a question to the client consisted of it alone, and so was a value used as
+  the key of a dictionary.
+- A request with tens of thousands of argument names, in the 2026-07-28 protocol, held the
+  server for seconds.
+- A task whose result cannot be written left a client waiting for `tasks/result`; the client
+  gets an error.
+
 ## [0.7.3] - 2026-12-22
 
 ### Added

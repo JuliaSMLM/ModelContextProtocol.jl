@@ -181,7 +181,7 @@ confirm = MCPTool(
 ```
 
 Request params are frozen at registration (plain JSON data is copied; this package's
-content types are put in their wire form; any other value JSON3 can write is taken
+content types are put in their wire form; any other value JSON.jl can write is taken
 as the JSON text it is written as at that moment), a task
 whose client does not answer within that time is failed and its waiters unwound, and
 cancellation unwinds the handler with [`TaskCancelledException`](@ref)

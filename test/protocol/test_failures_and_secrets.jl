@@ -37,7 +37,7 @@ end
 
     log = IOBuffer()
     ask(state, method, params) = with_logger(MCPLogger(log, Logging.Info)) do
-        process_message(server, state, JSON3.write(Dict("jsonrpc" => "2.0", "id" => 1,
+        process_message(server, state, JSON.json(Dict("jsonrpc" => "2.0", "id" => 1,
                                                         "method" => method, "params" => params)))
     end
     legacy = ServerState()
@@ -73,7 +73,7 @@ end
     end
 
     @testset "a background task's status and result" begin
-        created = JSON3.read(ask(legacy, "tools/call",
+        created = JSON.parse(ask(legacy, "tools/call",
             Dict("name" => "later", "arguments" => Dict(), "task" => Dict())))
         id = created.result.task.taskId
         status = ""

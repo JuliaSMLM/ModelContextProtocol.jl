@@ -15,8 +15,8 @@
             "properties" => Dict("id" => Dict("type" => "string")))),
         tool("tuple"; input_schema = Dict{String,Any}("type" => "object", "required" => ("id",)))])
     state = ServerState()
-    ask(method, params; modern = false) = JSON3.read(process_message(server, modern ? ServerState() : state,
-        JSON3.write(Dict("jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => !modern ? params :
+    ask(method, params; modern = false) = JSON.parse(process_message(server, modern ? ServerState() : state,
+        JSON.json(Dict("jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => !modern ? params :
             merge(Dict{String,Any}(params), Dict{String,Any}("_meta" => Dict(
                 "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities" => Dict())))))))
@@ -77,14 +77,14 @@ end
     out = Base.BufferStream()
     server = mcp_server(name = "long", version = "1", tools = [long, asks])
     server.transport = StdioTransport(input = IOBuffer(), output = out)
-    ask(id, method, params) = process_message(server, ServerState(), JSON3.write(Dict("jsonrpc" => "2.0",
+    ask(id, method, params) = process_message(server, ServerState(), JSON.json(Dict("jsonrpc" => "2.0",
         "id" => id, "method" => method, "params" => merge(Dict{String,Any}(params), Dict{String,Any}("_meta" => Dict(
             "io.modelcontextprotocol/protocolVersion" => "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities" => Dict("elicitation" => Dict(),
                 "extensions" => Dict("io.modelcontextprotocol/tasks" => Dict()))))))))
     start(name) = (ask(1, "tools/call", Dict("name" => name, "arguments" => Dict()));
-                   JSON3.read(readline(out)).result.taskId)
-    get_status(id) = JSON3.read(ask(2, "tasks/get", Dict("taskId" => id)))
+                   JSON.parse(readline(out)).result.taskId)
+    get_status(id) = JSON.parse(ask(2, "tasks/get", Dict("taskId" => id)))
     id = start("long")
     final = nothing
     @test timedwait(10.0; pollint = 0.05) do
@@ -130,7 +130,7 @@ end
     server.transport = StdioTransport(input = IOBuffer(), output = IOBuffer())
     state = ServerState(); state.protocol_version = "2025-11-25"; state.initialized = true
     user(scopes) = AuthenticatedUser(subject = "ann", provider = "p", scopes = scopes)
-    call(method, params, scopes) = JSON3.read(process_message(server, state, JSON3.write(Dict("jsonrpc" => "2.0",
+    call(method, params, scopes) = JSON.parse(process_message(server, state, JSON.json(Dict("jsonrpc" => "2.0",
         "id" => 1, "method" => method, "params" => params)); authenticated_user = user(scopes)))
     made = call("tools/call", Dict("name" => "guarded", "arguments" => Dict(), "task" => Dict()), ["admin"])
     id = made.result.task.taskId
@@ -165,11 +165,11 @@ end
                                  data_provider = () -> latin1)])
     for (method, params) in (("tools/call", Dict("name" => "file", "arguments" => Dict())),
                              ("resources/read", Dict("uri" => "l://1")))
-        reply = process_message(server, ServerState(), JSON3.write(Dict("jsonrpc" => "2.0", "id" => 1,
+        reply = process_message(server, ServerState(), JSON.json(Dict("jsonrpc" => "2.0", "id" => 1,
             "method" => method, "params" => params)))
         @test isvalid(reply)
         @test occursin("caf\ufffd", reply)
-        @test haskey(JSON3.read(reply), :result)
+        @test haskey(JSON.parse(reply), :result)
     end
     pushed = ModelContextProtocol.subscription_notification("notifications/tasks", Dict("text" => latin1), 1)
     @test isvalid(pushed) && occursin("caf\ufffd", pushed)
@@ -188,7 +188,7 @@ end
             tool("subprocess", _ -> (run(`\$(Base.julia_cmd()) --startup-file=no -e 'print("from-subprocess")'`); "two"))]))
         println("after the server")
         """
-    messages = join((JSON3.write(Dict("jsonrpc" => "2.0", "id" => i, "method" => m, "params" => p)) for (i, m, p) in (
+    messages = join((JSON.json(Dict("jsonrpc" => "2.0", "id" => i, "method" => m, "params" => p)) for (i, m, p) in (
         (1, "initialize", Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
                                "clientInfo" => Dict("name" => "t", "version" => "1"))),
         (2, "tools/call", Dict("name" => "prints", "arguments" => Dict())),
@@ -201,8 +201,8 @@ end
         success(process) || println(stderr, "the server exited with ", process.exitcode, ":\n", printed)
         @test success(process)
         @test length(written) == 4
-        @test [JSON3.read(line).id for line in written[1:3]] == [1, 2, 3]
-        @test [JSON3.read(line).result.content[1].text for line in written[2:3]] == ["one", "two"]
+        @test [JSON.parse(line).id for line in written[1:3]] == [1, 2, 3]
+        @test [JSON.parse(line).result.content[1].text for line in written[2:3]] == ["one", "two"]
         # Standard output is the program's again once the server has stopped
         @test written[4] == "after the server"
         @test occursin("loading data...", printed) && occursin("from-subprocess", printed)

@@ -1,80 +1,50 @@
 # src/utils/serialization.jl
 
 """
-    StructTypes definitions for MCP types
+    JSON serialization rules for MCP types
 
-Define serialization behavior for ModelContextProtocol types via StructTypes.jl.
-This module configures how various MCP types are serialized to and from JSON.
+JSON.jl serializes structs by field name. Wire-key renames live on the struct
+definitions as `JSON.@kwarg` field tags (e.g. `CallToolResult.is_error` → `isError`);
+the type-level `omit_null`/`omit_empty` rules below drop optional fields from the wire.
 """
 
-# Add StructTypes support for JSON serialization
-StructTypes.StructType(::Type{TextContent}) = StructTypes.Struct()
-StructTypes.StructType(::Type{ImageContent}) = StructTypes.Struct()
-StructTypes.StructType(::Type{AudioContent}) = StructTypes.Struct()
-StructTypes.StructType(::Type{TextResourceContents}) = StructTypes.Struct()
-StructTypes.StructType(::Type{BlobResourceContents}) = StructTypes.Struct()
-StructTypes.StructType(::Type{EmbeddedResource}) = StructTypes.Struct()
-StructTypes.StructType(::Type{ClientCapabilities}) = StructTypes.Struct()
-StructTypes.StructType(::Type{Implementation}) = StructTypes.Struct()
-StructTypes.StructType(::Type{InitializeParams}) = StructTypes.Struct()
-StructTypes.StructType(::Type{RequestMeta}) = StructTypes.Struct()
-StructTypes.StructType(::Type{ErrorInfo}) = StructTypes.Struct()
-StructTypes.StructType(::Type{ListResourcesParams}) = StructTypes.Struct()
-StructTypes.StructType(::Type{ListPromptsParams}) = StructTypes.Struct()
-StructTypes.StructType(::Type{GetPromptParams}) = StructTypes.Struct()
-StructTypes.StructType(::Type{PromptMessage}) = StructTypes.Struct()
-# A prompt's handler is code, not data: it stays out of the JSON form, which is
-# then the same for a static prompt as before the field existed
-StructTypes.StructType(::Type{MCPPrompt}) = StructTypes.Struct()
-StructTypes.excludes(::Type{MCPPrompt}) = (:handler,)
-StructTypes.StructType(::Type{T}) where {T<:RequestParams} = StructTypes.Struct()
-StructTypes.StructType(::Type{T}) where {T<:ResponseResult} = StructTypes.Struct()
+"""
+    JSON.omit_null(::Type{ClientCapabilities}) -> Bool
+
+Omit `nothing`-valued capability fields (`experimental`, `roots`, `sampling`) from JSON.
+"""
+JSON.omit_null(::Type{ClientCapabilities}) = true
 
 """
-    StructTypes.omitempties(::Type{ClientCapabilities}) -> Tuple{Symbol,Symbol,Symbol}
+    JSON.omit_empty(::Type{ClientCapabilities}) -> Bool
 
-Specify which fields should be omitted from JSON serialization when they are empty or null.
-
-# Arguments
-- `::Type{ClientCapabilities}`: The ClientCapabilities type
-
-# Returns
-- `Tuple{Symbol,Symbol,Symbol}`: Fields to omit when empty
+Omit empty capability objects from JSON.
 """
-function StructTypes.omitempties(::Type{ClientCapabilities})
-    (:experimental, :roots, :sampling)
-end
+JSON.omit_empty(::Type{ClientCapabilities}) = true
 
 """
-    StructTypes.omitempties(::Type{ListPromptsResult}) -> Tuple{Symbol}
+    StructUtils.fieldtags(::StructUtils.StructStyle, ::Type{MCPPrompt}) -> NamedTuple
 
-Specify which fields should be omitted from JSON serialization when they are empty or null.
-
-# Arguments
-- `::Type{ListPromptsResult}`: The ListPromptsResult type
-
-# Returns
-- `Tuple{Symbol}`: Fields to omit when empty
+Leave a prompt's `handler` out of its JSON form.
+A handler is code, not data, so the JSON form is the same for a static prompt as before the field existed.
+The tag is supplied through this method rather than on the struct definition, because `MCPPrompt` keeps `Base.@kwdef` and its hand-written back-compat constructors.
 """
-function StructTypes.omitempties(::Type{ListPromptsResult})
-    (:nextCursor,)
-end
+JSON.StructUtils.fieldtags(::JSON.StructUtils.StructStyle, ::Type{MCPPrompt}) = (handler = (json = (ignore = true,),),)
 
 """
-    StructTypes.names(::Type{CallToolResult})
+    JSON.omit_null(::Type{ListPromptsResult}) -> Bool
 
-Map Julia field names to their MCP wire keys: `is_error` → `isError` (the spec key —
-clients rely on it to detect tool errors) and `structured_content` → `structuredContent`.
+Omit `nextCursor` from JSON when it is `nothing`.
 """
-StructTypes.names(::Type{CallToolResult}) = ((:is_error, :isError), (:structured_content, :structuredContent))
+JSON.omit_null(::Type{ListPromptsResult}) = true
 
 """
-    StructTypes.omitempties(::Type{CallToolResult}) -> Tuple{Symbol,Symbol}
+    JSON.omit_null(::Type{CallToolResult}) -> Bool
 
-Omit `structured_content` and `_meta` from the response when they are `nothing`, so
+Omit `structuredContent` and `_meta` from the response when they are `nothing`, so
 tools that don't use them emit no `structuredContent`/`_meta` keys.
 """
-StructTypes.omitempties(::Type{CallToolResult}) = (:structured_content, :_meta)
+JSON.omit_null(::Type{CallToolResult}) = true
 
 """
     content2dict(content::Content) -> Dict{String,Any}
@@ -178,3 +148,77 @@ end
 # Routing through `content2dict` makes the wire shape identical to the auto-wrap path.
 Base.convert(::Type{Dict{String,Any}}, content::Content) = Dict{String,Any}(content2dict(content))
 
+
+"""
+    Lowered(value)
+
+A value that came out of `JSON.lower`. JSON.jl asks `JSON.lower` of everything it writes; this
+answers with the value itself, so that it is not lowered a second time.
+"""
+struct Lowered
+    value::Any
+end
+JSON.StructUtils.lower(x::Lowered) = x.value
+
+"""
+    USER_WIRE_LOWER
+
+The function that puts what a handler or provider returned in the form its types say in
+StructTypes, and tells whether one did. The StructTypes extension installs it when
+StructTypes is loaded; JSON.jl's own rules (`JSON.lower`, field tags) need nothing here,
+since JSON.jl applies them.
+"""
+const USER_WIRE_LOWER = Ref{Any}((x, look) -> (x, false))
+
+"""
+    mapped_wire_value(x, look::Bool=false) -> (value, found::Bool)
+
+`x` with every value of a StructTypes-mapped type in its mapped form, and whether it held
+one. Runs in the newest world: StructTypes, a type or its mapping may be defined after the
+server loop started. With `look`, no generator is run and no `JSON.lower` called.
+"""
+mapped_wire_value(@nospecialize(x), look::Bool = false) =
+    Base.invokelatest(USER_WIRE_LOWER[], x, look)::Tuple{Any,Bool}
+
+wire_value(@nospecialize(x)) = first(mapped_wire_value(x))
+
+"""
+    wire_json(x) -> String
+
+Write `x` as the text of a protocol message: values of a caller's types in their own mapped
+form, and what is not UTF-8 replaced (see [`valid_utf8`](@ref)).
+
+# Arguments
+- `x`: The value to serialize
+
+# Returns
+- `String`: The JSON text
+"""
+wire_json(@nospecialize(x))::String = valid_utf8(Base.invokelatest(JSON.json, wire_value(x))::String)
+
+# Types whose entries are what they show: a dictionary type of a caller may have a mapping
+plain_container(@nospecialize(x)) = parentmodule(typeof(x)) in (Base, Core, OrderedCollections, JSON)
+
+"""
+    wire_entries(x::AbstractDict) -> AbstractDict
+
+The entries of a dictionary a caller returned, to merge with others: of a type of the
+caller's, those its mapping leaves, and not those it holds.
+"""
+function wire_entries(x::AbstractDict)
+    plain_container(x) && return x
+    entries = JSON.parse(wire_json(x))
+    entries isa AbstractDict ? entries : LittleDict{String,Any}()
+end
+
+"""
+    wire_text(x::AbstractString) -> String
+
+The text a caller returned; of a string type of the caller's, what its mapping makes of it.
+"""
+function wire_text(x::AbstractString)::String
+    plain_container(x) && return String(x)
+    json = wire_json(x)
+    text = JSON.parse(json)
+    text isa AbstractString ? String(text) : json
+end

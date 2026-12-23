@@ -69,8 +69,8 @@
         @test strip(body) == "Body."
         # ...and so does the JSON form the entry is sent in (integers beyond 2^53
         # are compared as text: this test's JSON reader rounds them)
-        entry_json = JSON3.write(M.skill_entry(s)["frontmatter"])
-        from_json = plain(JSON3.read(entry_json, Dict{String,Any}))
+        entry_json = JSON.json(M.skill_entry(s)["frontmatter"])
+        from_json = plain(JSON.parse(entry_json, Dict{String,Any}))
         @test delete!(copy(from_json), "x-ints") == delete!(copy(fm), "x-ints")
         @test occursin("\"x-ints\":[0,-5,9007199254740993,-9223372036854775808]", entry_json)
         # The header text carries nothing a host's pre-parse screening reacts to:
@@ -341,8 +341,8 @@
                             resources = MCPResource(uri = "test://plain", name = "plain",
                                                     data_provider = () -> "plain"))
         state = ServerState()
-        call(method, params = Dict(); meta = skills_meta()) = JSON3.read(process_message(server, state,
-            JSON3.write(Dict("jsonrpc" => "2.0", "id" => 1, "method" => method,
+        call(method, params = Dict(); meta = skills_meta()) = JSON.parse(process_message(server, state,
+            JSON.json(Dict("jsonrpc" => "2.0", "id" => 1, "method" => method,
                              "params" => merge(Dict{String,Any}(params), Dict("_meta" => meta))))))
 
         # server/discover advertises the extension beside resources
@@ -370,7 +370,7 @@
         # skills/get: the same entry; unknown -> -32602
         g = call("skills/get", Dict("uri" => pdf.uri))["result"]
         @test g["resultType"] == "complete" && haskey(g, "ttlMs") && haskey(g, "cacheScope")
-        @test JSON3.write(g["skill"]) == JSON3.write(entry)
+        @test JSON.json(g["skill"]) == JSON.json(entry)
         @test !haskey(g, "nextCursor")
         for unknown in ("skill://nope/SKILL.md", pdf.root, pdf.root * "/templates/invoice.md", "")
             e = call("skills/get", Dict("uri" => unknown))["error"]
@@ -396,7 +396,7 @@
         md = call("resources/read", Dict("uri" => pdf.uri))["result"]["contents"][1]
         @test md["mimeType"] == "text/markdown"
         # ...and the SKILL.md header equals the listed frontmatter (the host's check)
-        @test read_header(String(md["text"]))[1] == plain(JSON3.read(JSON3.write(entry["frontmatter"]), Dict{String,Any}))
+        @test read_header(String(md["text"]))[1] == plain(JSON.parse(JSON.json(entry["frontmatter"]), Dict{String,Any}))
         # an unserved file in the skill namespace, and a directory, are not readable
         @test call("resources/read", Dict("uri" => pdf.root * "/absent.md"))["error"]["code"] == -32602
         @test call("resources/read", Dict("uri" => pdf.root))["error"]["code"] == -32602
@@ -444,7 +444,7 @@
         server = @test_logs (:warn, r"More than 100 skills") match_mode = :any mcp_server(
             name = "many", skills = skills)
         state = ServerState()
-        page(cursor) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        page(cursor) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => "skills/list",
             "params" => merge(Dict{String,Any}("_meta" => skills_meta()),
                               cursor === nothing ? Dict{String,Any}() : Dict{String,Any}("cursor" => cursor))))))["result"]
@@ -506,10 +506,10 @@
 
         # The server serves its own copy: changing the caller's skill afterwards
         # changes nothing that is listed or read
-        listed_before = JSON3.write(M.skill_entry(M.skill_catalog(server2).skills[1]))
+        listed_before = JSON.json(M.skill_entry(M.skill_catalog(server2).skills[1]))
         gamma.frontmatter["description"] = "changed"
         push!(gamma.directories, "bogus")
-        @test JSON3.write(M.skill_entry(M.skill_catalog(server2).skills[1])) == listed_before
+        @test JSON.json(M.skill_entry(M.skill_catalog(server2).skills[1])) == listed_before
         @test M.skill_directory_children(M.skill_catalog(server2).skills[1], gamma.root * "/bogus") === nothing
         # File content is immutable, so reading it cannot empty it
         @test String(M.skill_catalog(server2).skills[1].files[1].content) == M.skill_catalog(server2).skills[1].files[1].content
@@ -664,7 +664,7 @@
         published = M.skill_catalog(busy)
         @test length(published.skills) == 40 && length(published.files) == 80
         @test all(s -> all(f -> published.files[f.uri] === f, s.files), published.skills)
-        @test published.listing_bytes == sum(sizeof(JSON3.write(M.skill_entry(s))) for s in published.skills)
+        @test published.listing_bytes == sum(sizeof(JSON.json(M.skill_entry(s))) for s in published.skills)
 
         # A listing over the budget some hosts apply draws a warning
         wide = mcp_server(name = "wide")
@@ -936,7 +936,7 @@
         @test all(f -> key(f.uri) == f.uri, odd.files)
         odd_server = mcp_server(name = "odd", skills = odd)
         odd_state = ServerState()
-        odd_read(uri) = JSON3.read(process_message(odd_server, odd_state, JSON3.write(Dict(
+        odd_read(uri) = JSON.parse(process_message(odd_server, odd_state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => "resources/read",
             "params" => Dict("uri" => uri, "_meta" => skills_meta())))))
         for f in odd.files
@@ -1001,7 +1001,7 @@
             push!(first_skill.resources, MCPResource(uri = uri, name = "forced", data_provider = () -> "different"))
         end
         state = ServerState()
-        call(method, params) = JSON3.read(process_message(first_skill, state, JSON3.write(Dict(
+        call(method, params) = JSON.parse(process_message(first_skill, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method,
             "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
         for uri in inside[1:4]
@@ -1072,7 +1072,7 @@
                 uri_template = "skill://dept/archive/{f}", data_provider = archived)) === server
             skill_first || register!(server, skill)
             state = ServerState()
-            call(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+            call(method, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
                 "jsonrpc" => "2.0", "id" => 1, "method" => method,
                 "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
             text(uri) = call("resources/read", Dict("uri" => uri))["result"]["contents"][1]["text"]
@@ -1097,7 +1097,7 @@
         config = server.config
         configured = config.capabilities
         state = ServerState()
-        discover() = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        discover() = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => "server/discover",
             "params" => Dict("_meta" => skills_meta())))))["result"]["capabilities"]
         @test M.server_capabilities(server) === configured
@@ -1120,7 +1120,7 @@
             answers = Channel{Tuple{Bool,Bool}}(Inf)
             asker = Threads.@spawn begin
                 for _ in 1:50
-                    caps = JSON3.read(process_message(fresh, fresh_state, JSON3.write(Dict(
+                    caps = JSON.parse(process_message(fresh, fresh_state, JSON.json(Dict(
                         "jsonrpc" => "2.0", "id" => 1, "method" => "server/discover",
                         "params" => Dict("_meta" => skills_meta())))))["result"]["capabilities"]
                     put!(answers, (haskey(caps, "resources"),
@@ -1222,7 +1222,7 @@
     @testset "no skills: the extension is absent" begin
         server = mcp_server(name = "none", version = "1.0.0")
         state = ServerState()
-        call(method, params = Dict()) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        call(method, params = Dict()) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method,
             "params" => merge(Dict{String,Any}(params), Dict("_meta" => skills_meta()))))))
         exts = call("server/discover")["result"]["capabilities"]["extensions"]
@@ -1232,7 +1232,7 @@
             @test call(method, params)["error"]["code"] == -32601
         end
         # legacy: unknown methods too, and no extensions in initialize
-        legacy(method, params = Dict()) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        legacy(method, params = Dict()) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params))))
         init = legacy("initialize", Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
                                          "clientInfo" => Dict("name" => "t", "version" => "1")))
@@ -1246,7 +1246,7 @@
                      files = Dict("ref/a.md" => "a\n"))
         server = mcp_server(name = "legacy", version = "1.0.0", skills = s)
         state = ServerState()
-        legacy(method, params = nothing) = JSON3.read(process_message(server, state, JSON3.write(
+        legacy(method, params = nothing) = JSON.parse(process_message(server, state, JSON.json(
             params === nothing ? Dict("jsonrpc" => "2.0", "id" => 1, "method" => method) :
             Dict("jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params))))
         init = legacy("initialize", Dict("protocolVersion" => "2025-11-25", "capabilities" => Dict(),
@@ -1296,7 +1296,7 @@
                             skills = skill)
         for version in ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
             state = ServerState()
-            raw(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+            raw(method, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
                 "jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params))))
             init = raw("initialize", Dict("protocolVersion" => version, "capabilities" => Dict(),
                                           "clientInfo" => Dict("name" => "t", "version" => "1")))
@@ -1315,7 +1315,7 @@
         server = mcp_server(name = "fresh", version = "1.0.0",
                             skills = MCPSkill(name = "s", description = "d", body = "b"))
         state = ServerState()
-        raw(method, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        raw(method, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params))))
         # No initialize yet: the skills methods are not served
         @test raw("skills/list", Dict())["error"]["code"] == -32601

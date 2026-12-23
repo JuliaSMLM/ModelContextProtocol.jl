@@ -196,7 +196,7 @@ function decode_jwt_payload(token::String)
         payload_b64 = replace(payload_b64, "-" => "+", "_" => "/")
 
         payload_json = String(base64decode(payload_b64))
-        return read_json(payload_json, Dict{String,Any})
+        return read_json_object(payload_json)
     catch
         return nothing
     end
@@ -391,7 +391,7 @@ function decode_jwt_header(token::String)
         header_b64 = parts[1]
         padding = mod(4 - mod(length(header_b64), 4), 4)
         header_b64 = replace(header_b64 * repeat("=", padding), "-" => "+", "_" => "/")
-        return read_json(String(base64decode(header_b64)), Dict{String,Any})
+        return read_json_object(String(base64decode(header_b64)))
     catch
         return nothing
     end
@@ -520,7 +520,7 @@ function fetch_jwks_keys(url::String)
             captured === nothing && return nothing
             captured
         end
-        parsed = read_json(body)
+        parsed = read_json_object(body)
         haskey(parsed, "keys") || return nothing
         # Keep signature keys only: real-world JWKS documents (e.g. Keycloak) also
         # publish encryption keys (use="enc", alg=RSA-OAEP) that can never verify a
@@ -727,7 +727,7 @@ function validate_token(validator::IntrospectionValidator, token::AbstractString
     end
 
     result = try
-        read_json(String(response.body), Dict{String,Any})
+        read_json_object(String(response.body))
     catch
         return AuthResult("The introspection response is not a JSON object", :introspection_error)
     end

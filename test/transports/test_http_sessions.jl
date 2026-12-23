@@ -35,7 +35,7 @@ _session_headers(session, token) = vcat(
     token === nothing ? Pair{String,String}[] : ["Authorization" => "Bearer $token"])
 
 _session_post(url, message; session = nothing, token = nothing) =
-    HTTP.post(url, _session_headers(session, token), JSON3.write(message);
+    HTTP.post(url, _session_headers(session, token), JSON.json(message);
               status_exception = false, retry = false)
 
 _session_call(url, method, params = Dict(); id = 1, kwargs...) =
@@ -78,7 +78,7 @@ end
     @testset "each has its own version, subscriptions and log level" begin
         with_http_server(tools = [task_tool, warn_tool], resources = [resource]) do server, transport, url, port
             a = _join_server(url)
-            created = JSON3.read(_session_call(url, "tools/call",
+            created = JSON.parse(_session_call(url, "tools/call",
                 Dict("name" => "later", "arguments" => Dict(), "task" => Dict()); session = a).body)
             @test _session_call(url, "resources/subscribe", Dict("uri" => "s://1"); session = a).status == 200
 
@@ -87,7 +87,7 @@ end
 
             # The first client keeps what it negotiated
             r = _session_call(url, "tasks/get", Dict("taskId" => created.result.task.taskId); session = a)
-            @test haskey(JSON3.read(r.body), :result)
+            @test haskey(JSON.parse(r.body), :result)
             @test HTTP.header(r, "MCP-Protocol-Version") == "2025-11-25"
             @test HTTP.header(r, "Mcp-Session-Id") == a
             r = _session_call(url, "ping"; session = b)
@@ -299,7 +299,7 @@ end
 
     @testset "two clients may use the same request id for a listening stream" begin
         with_http_server(tools = [task_tool]) do server, transport, url, port
-            body = JSON3.write(Dict("jsonrpc" => "2.0", "id" => 1, "method" => "subscriptions/listen",
+            body = JSON.json(Dict("jsonrpc" => "2.0", "id" => 1, "method" => "subscriptions/listen",
                 "params" => Dict("notifications" => Dict("toolsListChanged" => true),
                     "_meta" => Dict("io.modelcontextprotocol/protocolVersion" => "2026-07-28",
                                     "io.modelcontextprotocol/clientCapabilities" => Dict()))))

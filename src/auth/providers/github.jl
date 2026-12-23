@@ -89,7 +89,7 @@ function github_request(validator::GitHubOAuthValidator, method::String, path::S
 end
 
 github_object(response::HTTP.Response) = try
-    read_json(String(response.body), Dict{String,Any})
+    read_json_object(String(response.body))
 catch
     nothing
 end
@@ -113,7 +113,7 @@ function fetch_github_user(validator::GitHubOAuthValidator, token::String)
     else
         github_request(validator, "POST", "/applications/$(HTTP.URIs.escapeuri(validator.client_id))/token",
                        "Basic " * base64encode("$(validator.client_id):$(validator.client_secret)"),
-                       JSON3.write(Dict("access_token" => token)))
+                       JSON.json(Dict("access_token" => token)))
     end
     response === nothing && return missing
     if response.status == 401 && validator.client_id !== nothing

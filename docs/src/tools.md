@@ -39,7 +39,7 @@ calculator_tool = MCPTool(
         haskey(operations, params["operation"]) ||
             return TextContent(text = "Unknown operation: use add, subtract, multiply or divide")
         result = operations[params["operation"]](params["a"], params["b"])
-        TextContent(text = JSON3.write(Dict("result" => result)))
+        TextContent(text = JSON.json(Dict("result" => result)))
     end
 )
 ```
@@ -210,7 +210,7 @@ file:
 ```julia
 # calculator.jl
 using ModelContextProtocol
-using JSON3
+using JSON
 
 calculator_tool = MCPTool(
     name = "calculate",
@@ -230,7 +230,7 @@ calculator_tool = MCPTool(
         haskey(operations, params["operation"]) ||
             return TextContent(text = "Unknown operation: use add, subtract, multiply or divide")
         result = operations[params["operation"]](params["a"], params["b"])
-        TextContent(text = JSON3.write(Dict("result" => result)))
+        TextContent(text = JSON.json(Dict("result" => result)))
     end
 )
 ```

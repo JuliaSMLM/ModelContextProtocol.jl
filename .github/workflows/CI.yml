@@ -67,6 +67,30 @@ jobs:
       - name: Pin HTTP.jl
         run: julia --project=. -e 'using Pkg; Pkg.add(PackageSpec(name="HTTP", version="${{ matrix.http }}")); Pkg.pin("HTTP"); Pkg.status("HTTP")'
       - uses: julia-actions/julia-runtest@v1
+  json-floor:
+    # The lowest JSON.jl release the compat bound admits, so the floor is tested rather than assumed.
+    name: JSON.jl at its compat floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+      - name: Pin JSON.jl to the floor of its compat bound
+        shell: julia --project=. --color=yes {0}
+        run: |
+          using Pkg, TOML
+          json_floor = VersionNumber(TOML.parsefile("Project.toml")["compat"]["JSON"])
+          Pkg.add(name = "JSON", version = json_floor)
+          Pkg.pin("JSON")
+          using JSON
+          pkgversion(JSON) == json_floor || error("expected JSON.jl $json_floor, resolved $(pkgversion(JSON))")
+      - uses: julia-actions/julia-runtest@v1
   docs:
     name: Documentation
     runs-on: ubuntu-latest

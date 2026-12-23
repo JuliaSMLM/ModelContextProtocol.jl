@@ -30,7 +30,7 @@ function auth_error_response(error_code::Symbol, message::String; resource_metad
     if error_code in (:unavailable, :introspection_error, :configuration_error)
         # The token was not judged, so it must not be called invalid: a client told
         # `invalid_token` discards a good token and sends its user to sign in again.
-        body = JSON3.write(Dict("error" => "temporarily_unavailable",
+        body = JSON.json(Dict("error" => "temporarily_unavailable",
             "error_description" => "The server cannot check access tokens at the moment."))
         return (503, body, Dict{String,String}("Content-Type" => "application/json",
                                                "Retry-After" => "5"))
@@ -71,7 +71,7 @@ function auth_error_response(error_code::Symbol, message::String; resource_metad
         "WWW-Authenticate" => www_auth,
         "Content-Type" => "application/json"
     )
-    body = JSON3.write(Dict(
+    body = JSON.json(Dict(
         "error" => oauth_error,
         "error_description" => description
     ))

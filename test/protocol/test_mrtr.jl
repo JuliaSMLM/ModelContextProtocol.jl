@@ -112,7 +112,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test_throws ArgumentError mcp_server(name = "short-key", version = "1.0.0",
                                               mrtr_state_key = rand(UInt8, 16))
         # Expiry: a hand-signed payload with an old iat is rejected
-        old = JSON3.write(Dict("v" => 2, "iat" => round(Int, time()) - 10_000, "ttl" => 600,
+        old = JSON.json(Dict("v" => 2, "iat" => round(Int, time()) - 10_000, "ttl" => 600,
                                "sub" => "alice", "mth" => "tools/call",
                                "dig" => "digest-1", "st" => nothing))
         mac = ModelContextProtocol.hmac_sha256(server.mrtr_state_key, old)
@@ -121,7 +121,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test !okx && occursin("expired", why)
         # Format versioning: a v1 (pre-provider-qualified-principal) token is
         # rejected as "unsupported version", never as a principal mismatch
-        v1 = JSON3.write(Dict("v" => 1, "iat" => round(Int, time()), "ttl" => 600,
+        v1 = JSON.json(Dict("v" => 1, "iat" => round(Int, time()), "ttl" => 600,
                               "sub" => "alice", "mth" => "tools/call",
                               "dig" => "digest-1", "st" => nothing))
         mac1 = ModelContextProtocol.hmac_sha256(server.mrtr_state_key, v1)
@@ -142,13 +142,13 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
             end)
         server = mcp_server(name = "mrtr-wire", version = "1.0.0", tools = [tool])
         state = ServerState()
-        call(id, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        call(id, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params))))
 
         # Undeclared capability -> -32021 with requiredCapabilities as an OBJECT
         r = call(1, Dict("name" => "confirm_tool", "arguments" => Dict(), "_meta" => mmeta(Dict())))
         @test r["error"]["code"] == -32021
-        @test r["error"]["data"]["requiredCapabilities"]["elicitation"] isa JSON3.Object
+        @test r["error"]["data"]["requiredCapabilities"]["elicitation"] isa JSON.Object
 
         # Declared -> InputRequiredResult with the full envelope, including the
         # REQUIRED (and defaulted) object schema on the form elicitation
@@ -168,7 +168,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
                          "inputResponses" => Dict("confirm" => Dict("action" => "accept")),
                          "requestState" => tok))
         @test r["result"]["resultType"] == "complete"
-        @test occursin("answer=accept carried=42", JSON3.write(r["result"]))
+        @test occursin("answer=accept carried=42", JSON.json(r["result"]))
 
         # Retry with the state but WITHOUT the response -> re-issue, not error
         r = call(4, Dict("name" => "confirm_tool", "arguments" => Dict(), "_meta" => mmeta(caps),
@@ -379,7 +379,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
             end)
         server = mcp_server(name = "mrtr-url", version = "1.0.0", tools = [tool, adaptive])
         state = ServerState()
-        call(id, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        call(id, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params))))
         form_only = Dict("elicitation" => Dict("form" => Dict()))
         bare = Dict("elicitation" => Dict())
@@ -424,7 +424,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test sent["type"] == "text" && sent["text"] == "hello"
         # the form the package sends in tool results and prompts: no null
         # `annotations` or `_meta`, which the spec schema rejects
-        @test JSON3.write(sent) == JSON3.write(ModelContextProtocol.content2dict(TextContent(text = "hello")))
+        @test JSON.json(sent) == JSON.json(ModelContextProtocol.content2dict(TextContent(text = "hello")))
         @test Set(String.(keys(sent))) == Set(["type", "text"])
         freeze = ModelContextProtocol._frozen_json
         # binary content is base64 under `mimeType`, as everywhere else
@@ -446,7 +446,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         # every content form matches what a tool result would carry
         for content in (TextContent(text = "hello"), image, audio,
                         ResourceLink(uri = "file:///a.txt", name = "a"))
-            @test JSON3.write(freeze(content)) == JSON3.write(ModelContextProtocol.content2dict(content))
+            @test JSON.json(freeze(content)) == JSON.json(ModelContextProtocol.content2dict(content))
         end
         # what a content value holds is checked like anything else in a request
         for bad in (Inf, identity)
@@ -466,7 +466,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         frozen = ModelContextProtocol._frozen_input_request(elicit_request("m"; requested_schema = Dict(
             "type" => "object", "properties" => Dict("when" => Dict("default" => stamp, "id" => id)))))
         @test frozen.params["requestedSchema"]["properties"]["when"] ==
-              Dict("default" => JSON3.read(JSON3.write(stamp)), "id" => "123e4567-e89b-12d3-a456-426614174000")
+              Dict("default" => JSON.parse(JSON.json(stamp)), "id" => "123e4567-e89b-12d3-a456-426614174000")
         # ...while a request switched to URL mode properly is judged as a URL request
         register!(server, MCPTool(name = "switched", description = "t", parameters = [],
             handler = (args, ctx) -> begin
@@ -492,16 +492,16 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
                          "inputResponses" => Dict("connect" => Dict("action" => "accept")),
                          "requestState" => r["result"]["requestState"]))
         @test r["result"]["resultType"] == "complete"
-        @test occursin("action=accept", JSON3.write(r["result"]))
+        @test occursin("action=accept", JSON.json(r["result"]))
 
         # client_supports lets the handler choose per client
         r = call(4, Dict("name" => "adaptive", "arguments" => Dict(), "_meta" => mmeta(both)))
-        @test collect(keys(r["result"]["inputRequests"])) == [:via_url]
+        @test collect(keys(r["result"]["inputRequests"])) == ["via_url"]
         r = call(5, Dict("name" => "adaptive", "arguments" => Dict(), "_meta" => mmeta(form_only)))
-        @test collect(keys(r["result"]["inputRequests"])) == [:via_form]
+        @test collect(keys(r["result"]["inputRequests"])) == ["via_form"]
         r = call(6, Dict("name" => "adaptive", "arguments" => Dict(), "_meta" => mmeta(Dict())))
         @test r["result"]["resultType"] == "complete"
-        @test occursin("cannot be asked", JSON3.write(r["result"]))
+        @test occursin("cannot be asked", JSON.json(r["result"]))
 
         # On a legacy request nothing can be asked, even with capabilities that
         # would suffice on a modern one (the same capabilities do, with a version)
@@ -542,7 +542,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         server = mcp_server(name = "prompt-handlers", version = "1.0.0",
                             prompts = [asking, plain, broken, throws])
         state = ServerState()
-        get_prompt(id, params) = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        get_prompt(id, params) = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => id, "method" => "prompts/get", "params" => params))))
         caps = Dict("elicitation" => Dict())
 
@@ -579,7 +579,7 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test [m["role"] for m in msgs] == ["assistant", "user", "user"]
         @test msgs[2]["content"]["text"] == "x is 7"
         @test msgs[3]["content"]["type"] == "image" && msgs[3]["content"]["mimeType"] == "image/png"
-        @test !occursin("template is ignored", JSON3.write(r["result"]))
+        @test !occursin("template is ignored", JSON.json(r["result"]))
         # ...required arguments are checked before the handler runs, whether
         # `arguments` is empty or omitted
         ran = Ref(0)
@@ -646,19 +646,19 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test occursin("input_required", result.error.message)
 
         # prompts/list never exposes the handler
-        listed = JSON3.read(process_message(server, state, JSON3.write(Dict(
+        listed = JSON.parse(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => 9, "method" => "prompts/list",
             "params" => Dict("_meta" => mmeta(Dict()))))))
         @test all(!haskey(p, "handler") for p in listed["result"]["prompts"])
         # ...and a prompt's direct JSON form has no handler either: a static
         # prompt serializes exactly as before the field existed, and a handler
         # that captures state does not break serialization
-        static_json = JSON3.read(JSON3.write(static))
+        static_json = JSON.parse(JSON.json(static))
         @test sort(String.(collect(keys(static_json)))) ==
               ["_meta", "arguments", "completions", "description", "icons", "messages", "name", "title"]
         captured = "state"
         capturing = MCPPrompt(name = "capturing", handler = args -> captured)
-        @test !haskey(JSON3.read(JSON3.write(capturing)), "handler")
+        @test !haskey(JSON.parse(JSON.json(capturing)), "handler")
 
         # The earlier positional shapes still construct (seven and eight fields)
         p7 = MCPPrompt("n", "d", [], [], nothing, nothing, nothing)
@@ -666,4 +666,46 @@ ModelContextProtocol.serialize_resource_contents(::_MrtrForeignResource) =
         @test p7.handler === nothing && p8.handler === nothing && p8.completions === nothing
         task_local_storage(:mcp_suppress_log_notifications, false)
     end
+end
+
+@testset "MRTR: a retry may re-spell a number the way JSON3 normalized it" begin
+    meta = Dict("io.modelcontextprotocol/protocolVersion" => "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities" => Dict("elicitation" => Dict()))
+    server = mcp_server(name = "respell", version = "1", tools = [
+        MCPTool(name = "ask", description = "a",
+                parameters = [ToolParameter(name = "n", type = "number", description = "n", required = true)],
+                handler = (args, ctx) -> isempty(input_responses(ctx)) ?
+                    InputRequired(Dict("q" => elicit_request("ok?"))) : TextContent(text = "done"))])
+    call(id, params) = begin
+        r = process_message(server, ServerState(), JSON.json(
+            Dict("jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params)))
+        task_local_storage(:mcp_suppress_log_notifications, false)
+        JSON.parse(r)
+    end
+    first_round = call(1, Dict("name" => "ask", "arguments" => Dict("n" => 42.0), "_meta" => meta))
+    token = first_round["result"]["requestState"]
+    retry(id, n) = call(id, Dict("name" => "ask", "arguments" => Dict("n" => n), "_meta" => meta,
+                                 "inputResponses" => Dict("q" => Dict("action" => "accept")),
+                                 "requestState" => token))
+    # 42.0 re-serialized as 42 is the same request
+    @test retry(2, 42)["result"]["resultType"] == "complete"
+    # ...but a different value is not
+    @test retry(3, 43)["error"]["code"] == -32602
+    @test retry(4, 42.5)["error"]["code"] == -32602
+
+    # Of the parsed text, as a message's parameters are
+    digest(text) = ModelContextProtocol.canonical_json_digest(ModelContextProtocol.plain_json(JSON.parse(text)))
+    @test digest("""{"n":42.0}""") == digest("""{"n":42}""") == digest("""{"n":4.2e1}""")
+    @test digest("""{"n":42.5}""") != digest("""{"n":42}""")
+    @test digest("""{"n":[1.0,{"m":2.0}]}""") == digest("""{"n":[1,{"m":2}]}""")
+    # Beyond Int64 both spellings are a Float64
+    @test digest("""{"n":1e20}""") == digest("""{"n":100000000000000000000}""")
+    # A boolean is not a number
+    @test digest("""{"n":true}""") != digest("""{"n":1}""")
+    # What 0.7.3 signed is accepted: these are its digests
+    sha(text) = bytes2hex(sha256(text))
+    @test digest("""{"b":[1.5,2],"a":{"z":1,"y":-0.0}}""") == sha("""{"a":{"y":0,"z":1},"b":[1.5,2.0]}""")
+    @test digest("""{"x":[2,1.5]}""") == sha("""{"x":[2,1.5]}""")
+    @test digest("""{"x":[1.5,null,2]}""") == sha("""{"x":[1.5,null,2.0]}""")
+    @test digest("""{"x":[9223372036854775808,1]}""") == sha("""{"x":[9.223372036854776e18,1.0]}""")
 end

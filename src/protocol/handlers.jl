@@ -241,7 +241,7 @@ function normalize_read_contents(data, fallback_uri::String, fallback_mime::Stri
     else
         [LittleDict{String,Any}(
             "uri" => fallback_uri,
-            "text" => data isa AbstractString ? String(data) : JSON3.write(data),
+            "text" => data isa AbstractString ? wire_text(data) : wire_json(data),
             "mimeType" => fallback_mime
         )]
     end
@@ -340,12 +340,12 @@ documented behavior holds for the default `return_type = Vector{Content}` too.
 function convert_to_content_type(result::Any)
     # Dict -> JSON string wrapped in TextContent
     if result isa AbstractDict
-        return TextContent(type = "text", text = JSON3.write(result))
+        return TextContent(type = "text", text = wire_json(result))
     end
 
     # String -> TextContent
     if result isa AbstractString
-        return TextContent(type = "text", text = String(result))
+        return TextContent(type = "text", text = wire_text(result))
     end
 
     # (raw bytes, mime type) -> ImageContent
@@ -858,7 +858,7 @@ vector of any of these.
 """
 prompt_messages(m::PromptMessage)::Vector{PromptMessage} = [m]
 prompt_messages(text::AbstractString)::Vector{PromptMessage} =
-    [PromptMessage(content = TextContent(text = String(text)))]
+    [PromptMessage(content = TextContent(text = wire_text(text)))]
 prompt_messages(c::Union{TextContent,ImageContent,AudioContent,ResourceLink,EmbeddedResource})::Vector{PromptMessage} =
     [PromptMessage(content = c)]
 prompt_messages(items::AbstractVector)::Vector{PromptMessage} =
@@ -897,7 +897,7 @@ cause) rather than silently coercing.
 """
 function completion_values(sources, arg_name::String, value::String,
                            context_args::Union{Nothing,Dict{String,String}})::Vector{String}
-    _completion_string(v) = v isa AbstractString ? String(v) : throw(ArgumentError(
+    _completion_string(v) = v isa AbstractString ? wire_text(v) : throw(ArgumentError(
         "completion source for '$(arg_name)' must produce strings; got $(typeof(v))"))
     sources isa AbstractDict || return String[]
     # Presence-aware: only an ABSENT entry means "no suggestions" — an explicitly
@@ -1414,7 +1414,7 @@ function validate_tool_headers(tool::MCPTool)::Vector{Tuple{Vector{String},Strin
         # subschema into a proper tree, so the context-aware walk sees exactly
         # what tools/list will emit.
         normalized = try
-            read_json(JSON3.write(tool.input_schema))
+            JSON.parse(wire_json(tool.input_schema))
         catch
             throw(ArgumentError(
                 "tool '$(tool.name)': input_schema is not JSON-serializable"))
@@ -1543,9 +1543,10 @@ function param_header_violation(annotated::Vector{Tuple{Vector{String},String}},
             return "Mcp-Param-$(sfx) header carries a malformed Base64 sentinel value"
         # SEP-2243 limits mirrored integers to the JavaScript-safe range — a
         # value JS clients cannot even represent has no faithful mirror. The
-        # check covers integral FLOATS too: JSON3 parses integer tokens beyond
-        # Int64 as Float64, which would otherwise slide into the approximate
-        # float comparison (where 9223372036854775808 and ...809 collapse)
+        # check covers integral FLOATS too (e.g. 1e30), which would otherwise slide
+        # into the approximate float comparison (where 9223372036854775808 and
+        # ...809 collapse); JSON.parse yields Int128/BigInt for integer tokens
+        # beyond Int64, which the Integer branch range-checks
         is_integral = (value isa Integer && !(value isa Bool)) ||
                       (value isa AbstractFloat && isinteger(value))
         if is_integral && !(-9007199254740991 <= value <= 9007199254740991)
@@ -1555,13 +1556,13 @@ function param_header_violation(annotated::Vector{Tuple{Vector{String},String}},
             decoded == String(value)
         elseif value isa Bool
             decoded == string(value)
-        elseif value isa Integer
+        elseif is_integral
             # EXACT integer comparison through the full JSON number grammar:
-            # JSON3 normalizes integral tokens like 42.0 and 1e3 to Int64, so
-            # the mirror may legitimately arrive in decimal or exponent form —
-            # but the comparison must stay exact (a Float64 round-trip would
+            # the mirror may legitimately arrive in decimal or exponent form
+            # (42.0, 1e3) — but the comparison must stay exact (a Float64 round-trip would
             # collapse distinct values, and tryparse(Float64, "0x10") accepts
             # hex). _json_integer_value evaluates the token exactly.
+            # An integral FLOAT takes this branch too: JSON.jl parses a body token written 42.0 as Float64, and comparing it through Float64 would accept a header such as 42.000000000000001 that a gateway reads as another value.
             parsed = _json_integer_value(decoded)
             parsed !== nothing && parsed == BigInt(value)
         elseif value isa AbstractFloat
@@ -2121,7 +2122,7 @@ Return a copy of `result` whose `_meta` carries the spec-required
 """
 function with_related_task_meta(result::CallToolResult, task_id::String)::CallToolResult
     meta = result._meta === nothing ? LittleDict{String,Any}() :
-           LittleDict{String,Any}(result._meta)
+           LittleDict{String,Any}(wire_entries(result._meta))
     meta[RELATED_TASK_META_KEY] = LittleDict{String,Any}("taskId" => task_id)
     CallToolResult(
         content=result.content,
@@ -2206,11 +2207,15 @@ function handle_task_result(ctx::RequestContext, params::TaskResultParams)::Hand
     request_id = ctx.request_id
     Threads.@spawn begin
         wait(record.done)
-        response = lock(store.lock) do
-            task_terminal_response(request_id, record)
-        end
         try
-            deliver_response(transport, route, serialize_message(response))
+            payload = try
+                serialize_message(lock(() -> task_terminal_response(request_id, record), store.lock))
+            catch e
+                # The client waits for this answer: a result that cannot be written is an error
+                serialize_message(JSONRPCError(id = request_id, error = ErrorInfo(
+                    code = ErrorCodes.INTERNAL_ERROR, message = failure_message("Internal error", e))))
+            end
+            deliver_response(transport, route, payload)
         catch e
             @debug "Failed to deliver deferred tasks/result response" error=e
         end

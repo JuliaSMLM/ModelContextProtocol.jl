@@ -104,11 +104,11 @@ end
 # written is an error that says so, not a schema of the wrong shape
 function _json_form(value, name::String)
     json = try
-        JSON3.write(value)
+        wire_json(value)
     catch
         throw(ArgumentError("`$name` holds a value that cannot be written as JSON (a $(nameof(typeof(value))))"))
     end
-    read_json(json)
+    JSON.parse(json)
 end
 
 # The request's own copy of its top-level params, with String keys: what the
@@ -152,7 +152,7 @@ Form mode passes the answer through the client, so it MUST NOT ask for secrets
 - `InputRequest`: The request for an `InputRequired` return
 """
 function elicit_request(message::AbstractString; requested_schema=nothing, _meta=nothing)::InputRequest
-    message = String(message)
+    message = wire_text(message)
     schema = requested_schema === nothing ?
         LittleDict{String,Any}("type" => "object", "properties" => LittleDict{String,Any}()) :
         requested_schema
@@ -476,8 +476,9 @@ end
 """
     canonicalize_json(x) -> Any
 
-Rebuild a JSON value with all object keys sorted (recursively), producing a
-serialization-stable structure for digesting. Non-container values pass through.
+Rebuild a JSON value with all object keys sorted (recursively), producing a serialization-stable structure for digesting.
+Other values pass through: `plain_json` has put the numbers of a parsed message in one form,
+so a client that writes `42.0` as `42` on a retry sends the same request.
 
 # Arguments
 - `x`: Any parsed JSON value
@@ -489,7 +490,7 @@ function canonicalize_json(x)
     if x isa AbstractDict
         prs = Tuple{String,Any}[(String(k), v) for (k, v) in pairs(x)]
         sort!(prs, by = first)
-        d = LittleDict{String,Any}()
+        d = OrderedDict{String,Any}()
         for (k, v) in prs
             d[k] = canonicalize_json(v)
         end
@@ -513,7 +514,7 @@ bind an issued `requestState` to the exact original params it may resume.
 # Returns
 - `String`: The hex digest
 """
-canonical_json_digest(x)::String = bytes2hex(sha256(JSON3.write(canonicalize_json(x))))
+canonical_json_digest(x)::String = bytes2hex(sha256(JSON.json(canonicalize_json(x))))
 
 """
     principal_identity(user::AuthenticatedUser) -> String
@@ -526,7 +527,7 @@ delimiter concatenation) makes the pair unambiguous — `("a", "b\\x1fc")` and
 so it never participates.
 """
 principal_identity(user::AuthenticatedUser)::String =
-    JSON3.write([user.provider, user.subject])
+    JSON.json([user.provider, user.subject])
 
 """
     mrtr_principal(user::Union{AuthenticatedUser,Nothing}) -> String
@@ -586,14 +587,16 @@ function issue_request_state(server::Server, method::String, params_digest,
     # must fail as "unsupported version", not as a confusing principal
     # mismatch, and mixed-version replica fleets sharing a key must drain
     # in-flight exchanges (<= the state TTL) across such an upgrade.
-    payload = JSON3.write(LittleDict{String,Any}(
+    payload = wire_json(LittleDict{String,Any}(
         "v" => 2,
         "iat" => round(Int, time()),
         "ttl" => MRTR_STATE_TTL_SECS,
         "sub" => principal,
         "mth" => method,
         "dig" => something(params_digest, ""),
-        "st" => handler_state,
+        # Closed-world check: JSON.json would silently stringify a Function or
+        # dump an arbitrary struct's fields, so non-JSON state must fail here
+        "st" => _frozen_json(handler_state),
     ))
     mac = hmac_sha256(server.mrtr_state_key, payload)
     string(base64encode(payload), ".", base64encode(mac))
@@ -630,10 +633,11 @@ function verify_request_state(server::Server, token::AbstractString, method::Str
     _ct_eq(mac, hmac_sha256(server.mrtr_state_key, payload_json)) ||
         return (false, "signature mismatch")
     payload = try
-        read_json(payload_json)
+        plain_json(JSON.parse(payload_json))
     catch
         return (false, "malformed token")
     end
+    payload isa JSON.Object || return (false, "malformed token")
     get(payload, :v, nothing) == 2 || return (false, "unsupported version")
     iat = get(payload, :iat, nothing)
     ttl = get(payload, :ttl, nothing)

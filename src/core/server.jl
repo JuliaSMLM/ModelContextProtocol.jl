@@ -78,7 +78,7 @@ function register!(server::Server, skill::MCPSkill)
     # Everything that can fail happens before anything is published: the skill is
     # checked and copied, and its entry serialized once
     owned = owned_skill(skill)
-    entry_bytes = sizeof(JSON3.write(skill_entry(owned)))
+    entry_bytes = sizeof(JSON.json(skill_entry(owned)))
 
     # Advice about limits some hosts apply, from the catalog as it is now. It is
     # given before the registration proper, outside the lock: whatever a logger

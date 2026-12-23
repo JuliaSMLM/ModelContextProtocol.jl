@@ -64,11 +64,11 @@
         try
             @test post("sk-owner", init_2025).status == 200
             @test post("sk-other", init_2025).status == 200
-            created = JSON3.read(codeunits(String(post("sk-owner", call).body)))
+            created = JSON.parse(codeunits(String(post("sk-owner", call).body)))
             tid = String(created.result.task.taskId)
 
             # The owner reads the task's state by asking, as before
-            get_task_as(token) = JSON3.read(codeunits(String(post(token,
+            get_task_as(token) = JSON.parse(codeunits(String(post(token,
                 """{"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"taskId":"$tid"}}""").body)))
             deadline = time() + 10
             state = get_task_as("sk-owner")

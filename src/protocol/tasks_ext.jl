@@ -264,10 +264,10 @@ owned snapshot at registration, so a key's content can never change across polls
 will be surfaced. Plain JSON data (nested dicts/vectors/tuples/sets of strings,
 numbers, booleans, and `nothing`, what `elicit_request` and friends naturally
 produce) is copied; this package's content types, resource contents, role
-constants, dates and UUIDs are stored in their wire form; any other value JSON3
+constants, dates and UUIDs are stored in their wire form; any other value JSON.jl
 can write (a struct, an enum) is stored as the JSON text it is written as at
 registration. A function, a number that is not finite, another package's content
-type, and a value JSON3 cannot write are rejected with an `ArgumentError`.
+type, and a value JSON.jl cannot write are rejected with an `ArgumentError`.
 
 Before detachment there is no `inputRequests` surface: a handler that needs input
 to DECIDE (e.g. whether to proceed at all) returns [`InputRequired`](@ref) for
@@ -287,16 +287,26 @@ task_await_input(ctx::RequestContext, request::InputRequest) =
 # Freeze of a JSON value: the result is an OWNED value sharing no mutable state
 # with the input. Plain data is rebuilt: containers copied, strings snapshotted,
 # big numbers duplicated, this package's content types put in their wire form.
-# Any other value JSON3 can write is written once and kept as that text. Not
+# Any other value JSON.jl can write is written once and kept as that text. Not
 # deepcopy: Base documents deepcopy passing some mutable types through by identity
 # (e.g. Regex), and custom types can specialize deepcopy_internal the same way.
-# Floats must be finite (JSON3 rejects NaN/Inf, which would otherwise register a
+# Floats must be finite (JSON.jl rejects NaN/Inf, which would otherwise register a
 # request no tasks/get can ever serialize), and non-String strings are
 # snapshotted through OUR buffer (a custom subtype's String()/string() can return
 # a byte-aliased String). Numeric fidelity is exact: the plain integer types are
 # kept as they are, and nothing is reparsed (a JSON round-trip would read an
 # integer beyond Int64, e.g. 10^30 in a schema `const`, as a lossy Float64).
 function _frozen_json(x)
+    # A dictionary, list or string type of a caller may have a mapping of its own; the
+    # types of Base and of JSON have none, and their parts are looked at one by one below
+    if x isa Union{AbstractDict,AbstractVector,AbstractSet,AbstractString} &&
+       !plain_container(x)
+        w = wire_value(x)
+        w isa OrderedDict && return _frozen_json(w)
+        w === x || return JSON.JSONText(wire_json(w))
+        y = Base.invokelatest(JSON.StructUtils.lower, JSON.JSONWriteStyle(), x)
+        y === x || return JSON.JSONText(wire_json(Lowered(y)))
+    end
     if x === nothing || x === missing || x isa Bool
         x
     elseif x isa String
@@ -307,11 +317,11 @@ function _frozen_json(x)
         x
     elseif x isa Union{Float16,Float32,Float64,BigInt,BigFloat}
         (x isa AbstractFloat && !isfinite(x)) && throw(ArgumentError(
-            "input request params must be finite numbers (JSON has no NaN/Inf); got $x"))
+            "JSON numbers must be finite (JSON has no NaN/Inf); got $x"))
         # BigInt/BigFloat have mutable GMP/MPFR backing; Base owns this deepcopy
         x isa Union{BigInt,BigFloat} ? deepcopy(x) : x
     elseif x isa Union{AbstractDict,NamedTuple}
-        out = LittleDict{String,Any}()
+        out = OrderedDict{String,Any}()
         for (k, v) in pairs(x)
             out[_frozen_json_key(k)] = _frozen_json(v)
         end
@@ -330,13 +340,13 @@ function _frozen_json(x)
     elseif x isa Union{Role,Dates.TimeType,Base.UUID}
         # Role constants, dates and UUIDs are written as strings: take that
         # string. They hold nothing a later change could reach
-        _frozen_json(read_json(JSON3.write(x)))
+        _frozen_json(JSON.parse(JSON.json(x)))
     elseif x isa Union{Function,Content,ResourceContents}
         # A function has no JSON meaning, and a content type of another package is
         # not taken: its fields are not its wire form
         throw(ArgumentError(
             "input request params must be JSON data (dicts, vectors, strings, numbers, " *
-            "booleans, this package's content types, or any other value JSON3 can " *
+            "booleans, this package's content types, or any other value JSON.jl can " *
             "write); got $(typeof(x))"))
     else
         # Any other value (a caller's struct or enum, a type with a StructTypes
@@ -345,31 +355,14 @@ function _frozen_json(x)
         # itself is kept and sent as it is: nothing the caller holds can change it,
         # and parsing it back would turn an integer beyond Int64 into a Float64
         json = try
-            JSON3.write(x)
+            wire_json(x)
         catch
             throw(ArgumentError(
                 "input request params hold a $(typeof(x)) that cannot be written as JSON"))
         end
-        FrozenJSONText(json)
+        JSON.JSONText(json)
     end
 end
-
-"""
-    FrozenJSONText(json::String)
-
-Hold the JSON text of one value inside an input request's snapshot.
-
-A value of a caller's own type is written once, when the request is handed over,
-and this text is what every later serialization of the snapshot emits.
-
-# Fields
-- `json::String`: The JSON text of the value
-"""
-struct FrozenJSONText
-    json::String
-end
-StructTypes.StructType(::Type{FrozenJSONText}) = JSON3.RawType()
-JSON3.rawbytes(x::FrozenJSONText) = codeunits(x.json)
 
 _frozen_json_key(k) = k isa String ? k : sprint(print, k)
 

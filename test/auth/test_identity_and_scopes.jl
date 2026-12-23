@@ -51,7 +51,7 @@
             server.transport = StdioTransport(input = IOBuffer(), output = IOBuffer())
             state = ServerState()
             process_message(server, state, init_2025)
-            created = JSON3.read(codeunits(process_message(server, state, make; authenticated_user = owner)))
+            created = JSON.parse(codeunits(process_message(server, state, make; authenticated_user = owner)))
             tid = String(created.result.task.taskId)
             deadline = time() + 10
             while time() < deadline
@@ -59,7 +59,7 @@
                 record !== nothing && task_is_terminal(record) && break
                 sleep(0.05)
             end
-            JSON3.read(codeunits(process_message(server, state,
+            JSON.parse(codeunits(process_message(server, state,
                 """{"jsonrpc":"2.0","id":4,"method":"$method","params":{"taskId":"$tid"}}""";
                 authenticated_user = asker)))
         end
@@ -79,7 +79,7 @@
 
     @testset "OAuthConfig(require_subject = true) refuses a token that names no subject" begin
         b64(x) = replace(base64encode(x), "+" => "-", "/" => "_", "=" => "")
-        jwt(claims) = join((b64("""{"alg":"RS256","typ":"JWT"}"""), b64(JSON3.write(claims)), "sig"), ".")
+        jwt(claims) = join((b64("""{"alg":"RS256","typ":"JWT"}"""), b64(JSON.json(claims)), "sig"), ".")
         expires = round(Int, time()) + 3600
         claims(extra...) = Dict{String,Any}("iss" => "https://login.site-a.example", "aud" => "srv",
                                             "exp" => expires, extra...)

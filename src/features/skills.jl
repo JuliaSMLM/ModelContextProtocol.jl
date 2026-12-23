@@ -188,7 +188,7 @@ function skill_seal(name, description, uri, root, frontmatter, files, directorie
     for part in (name, description, uri, root)
         print(io, sizeof(part), ':', part, '\n')
     end
-    JSON3.write(io, frontmatter); print(io, '\n')
+    JSON.json(io, frontmatter); print(io, '\n')
     for f in files
         for part in (f.uri, f.path, f.mime_type, f.digest)
             print(io, sizeof(part), ':', part, '\n')
@@ -198,7 +198,7 @@ function skill_seal(name, description, uri, root, frontmatter, files, directorie
     for d in directories
         print(io, sizeof(d), ':', d, '\n')
     end
-    JSON3.write(io, _meta)
+    JSON.json(io, _meta)
     bytes2hex(sha256(take!(io)))
 end
 
@@ -1298,7 +1298,7 @@ function owned_skill(skill::MCPSkill)::MCPSkill
     end
     (get(skill.frontmatter, "name", nothing) == skill.name &&
      get(skill.frontmatter, "description", nothing) == skill.description &&
-     JSON3.write(frontmatter) == JSON3.write(skill.frontmatter)) || changed()
+     JSON.json(frontmatter) == JSON.json(skill.frontmatter)) || changed()
     meta = try
         skill_entry_meta(skill._meta)
     catch e

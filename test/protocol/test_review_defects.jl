@@ -23,7 +23,7 @@ struct _ReviewTag
     name::String
 end
 Base.string(t::_ReviewTag) = t.name
-ModelContextProtocol.StructTypes.StructType(::Type{_ReviewTag}) = ModelContextProtocol.StructTypes.StringType()
+StructTypes.StructType(::Type{_ReviewTag}) = StructTypes.StringType()
 struct _ReviewEmpty end
 struct _ReviewWide
     n::Int128
@@ -46,12 +46,6 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
             secret_file = joinpath(dir, "s.txt")
             write(secret_file, "review-secret-4711")
 
-            # The helper every parse goes through reads the text, not the file
-            @test_throws Exception ModelContextProtocol.read_json(request_file)
-            @test_throws Exception ModelContextProtocol.read_json(request_file, Dict{String,Any})
-            @test ModelContextProtocol.read_json("""{"a":1}""").a == 1
-            @test ModelContextProtocol.read_json(codeunits("""{"a":1}"""), Dict{String,Any})["a"] == 1
-
             # A message that is a file's path is a parse error, and the answer
             # holds nothing of the file
             for path in (request_file, secret_file)
@@ -71,16 +65,6 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
                 @test !occursin("\"result\"", reply)   # the request in the file did not run
             end
         end
-        # No source line parses a string with JSON3 directly
-        src = joinpath(dirname(dirname(pathof(ModelContextProtocol))), "src")
-        offenders = String[]
-        for (root, _, files) in walkdir(src), f in files
-            endswith(f, ".jl") || continue
-            path = joinpath(root, f)
-            endswith(path, joinpath("utils", "json.jl")) && continue
-            occursin(r"JSON3\.read!?\(", read(path, String)) && push!(offenders, relpath(path, src))
-        end
-        @test isempty(offenders)
     end
 
     @testset "A prompt template is filled in one pass" begin
@@ -139,7 +123,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         frozen = ModelContextProtocol._frozen_input_request(r)
         @test frozen.params["requestedSchema"]["type"] == "object"
         @test frozen.params["requestedSchema"]["properties"]["name"]["type"] == "string"
-        @test JSON3.read(JSON3.write(frozen.params)).requestedSchema.required[1] == "name"
+        @test JSON.parse(JSON.json(frozen.params)).requestedSchema.required[1] == "name"
         # Still an object schema, whatever it is written as
         @test_throws ArgumentError elicit_request("Who?"; requested_schema = (type = "string",))
         @test_throws ArgumentError elicit_request("Who?"; requested_schema = (type = "object", properties = 3))
@@ -150,7 +134,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         s = sampling_request(Dict("messages" => [msg], "maxTokens" => 5))
         ir = ModelContextProtocol.frozen_input_required(InputRequired(Dict("k" => s)))
         params = ir.requests["k"].params
-        sent() = JSON3.read(codeunits(JSON3.write(params)))
+        sent() = JSON.parse(codeunits(JSON.json(params)))
         @test sent().messages[1].role == "user"
         @test sent().messages[1].content.text == "hi"
         # fixed when the request is handed over: a later change to the struct is not sent
@@ -162,8 +146,8 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         kinds = sampling_request(Dict("messages" => Any[], "maxTokens" => 5, "metadata" => Dict(
             "priority" => _review_high, "tag" => _ReviewTag("ok"), "empty" => _ReviewEmpty(),
             "wide" => _ReviewWide(Int128(2)^70 + 1))))
-        kinds_json = JSON3.write(ModelContextProtocol._frozen_input_request(kinds).params)
-        @test kinds_json == JSON3.write(kinds.params)   # the text 0.7.0 wrote for the same values
+        kinds_json = JSON.json(ModelContextProtocol._frozen_input_request(kinds).params)
+        @test JSON.parse(kinds_json) == JSON.parse(ModelContextProtocol.wire_json(kinds.params))
         @test occursin("\"priority\":\"_review_high\"", kinds_json)
         @test occursin("\"tag\":\"ok\"", kinds_json)
         @test occursin("1180591620717411303425", kinds_json)   # exact, not a rounded float
@@ -171,20 +155,20 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         # So are values of Base types that 0.7.0 wrote as JSON
         base_kinds = sampling_request(Dict("messages" => Any[], "maxTokens" => 5, "metadata" => Dict(
             "pair" => ("a" => 1), "version" => v"1.2.3", "matrix" => [1 2; 3 4], "ratio" => 3//4)))
-        base_json = JSON3.write(ModelContextProtocol._frozen_input_request(base_kinds).params)
-        @test base_json == JSON3.write(base_kinds.params)
+        base_json = JSON.json(ModelContextProtocol._frozen_input_request(base_kinds).params)
+        @test JSON.parse(base_json) == JSON.parse(ModelContextProtocol.wire_json(base_kinds.params))
         @test occursin("\"version\":\"1.2.3\"", base_json)
         # A matrix is fixed like anything else: a later change is not sent
         grid = [1 2; 3 4]
         fixed = ModelContextProtocol._frozen_input_request(
             sampling_request(Dict{String,Any}("messages" => Any[], "grid" => grid)))
         grid[1, 1] = 99
-        @test !occursin("99", JSON3.write(fixed.params))
+        @test !occursin("99", JSON.json(fixed.params))
 
         # A dictionary schema whose properties are a struct is an object schema too
         by_struct = elicit_request("Who?"; requested_schema = Dict{String,Any}(
             "type" => "object", "properties" => _ReviewProperties((type = "string",))))
-        @test JSON3.read(codeunits(JSON3.write(ModelContextProtocol._frozen_input_request(by_struct).params))
+        @test JSON.parse(codeunits(JSON.json(ModelContextProtocol._frozen_input_request(by_struct).params))
                         ).requestedSchema.properties.name.type == "string"
         @test_throws ArgumentError elicit_request("Who?"; requested_schema = Dict{String,Any}(
             "type" => "object", "properties" => _ReviewNotASchema[]))
@@ -211,7 +195,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
                 "draft" => sampling_request(Dict("messages" => [msg], "maxTokens" => 5)))))
         server = mcp_server(name = "compat", version = "0.0.1", tools = [tool])
         meta = """"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"elicitation":{},"sampling":{}},"io.modelcontextprotocol/clientInfo":{"name":"t","version":"1"}}"""
-        reply = JSON3.read(process_message(server, ServerState(),
+        reply = JSON.parse(process_message(server, ServerState(),
             """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask","arguments":{},$meta}}"""))
         @test !haskey(reply, :error)
         @test reply.result.resultType == "input_required"
@@ -226,10 +210,10 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
                 HttpTransport(port = 39998, auth = auth)
             @test !ModelContextProtocol.tasks_list_offered(server)
             state = ServerState()
-            init = JSON3.read(process_message(server, state,
+            init = JSON.parse(process_message(server, state,
                 """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"""))
             @test !haskey(init.result.capabilities.tasks, :list)
-            listed = JSON3.read(process_message(server, state,
+            listed = JSON.parse(process_message(server, state,
                 """{"jsonrpc":"2.0","id":2,"method":"tasks/list","params":{}}"""))
             @test listed.error.code == -32601
         end
@@ -249,16 +233,16 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         process_message(server, state,
             """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
         # An ordinary call
-        plain = JSON3.read(process_message(server, state,
+        plain = JSON.parse(process_message(server, state,
             """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ugly","arguments":{}}}"""))
         @test haskey(plain, :error) || plain.result.isError
         # A background task: it ends, it does not stay "working"
-        created = JSON3.read(process_message(server, state,
+        created = JSON.parse(process_message(server, state,
             """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ugly","arguments":{},"task":{}}}"""))
         tid = created.result.task.taskId
         status = ""
         ended = timedwait(20.0; pollint = 0.05) do
-            got = JSON3.read(process_message(server, state,
+            got = JSON.parse(process_message(server, state,
                 """{"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"taskId":"$tid"}}"""))
             status = String(got.result.status)
             status != "working"
@@ -285,7 +269,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
             """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
         for (id, method, params) in ((2, "prompts/get", """{"name":"ugly-prompt"}"""),
                                      (3, "resources/read", """{"uri":"review://ugly"}"""))
-            reply = JSON3.read(codeunits(process_message(other, other_state,
+            reply = JSON.parse(codeunits(process_message(other, other_state,
                 """{"jsonrpc":"2.0","id":$id,"method":"$method","params":$params}""")))
             @test reply.id == id
             @test reply.error.code == -32603

@@ -10,7 +10,7 @@ function _review_serve_folder(dir::AbstractString, messages::Vector{String})
     start!(server; transport = StdioTransport(input = IOBuffer(join(messages, "\n") * "\n"), output = out))
     replies = Dict{Int,Any}()
     for line in split(String(take!(out)), '\n'; keepempty = false)
-        msg = JSON3.read(codeunits(line))
+        msg = JSON.parse(codeunits(line))
         haskey(msg, :id) && (replies[msg.id] = msg)
     end
     return replies
@@ -21,7 +21,7 @@ end
     legacy_call(server, state, id, name, arguments = nothing) = begin
         params = Dict{String,Any}("name" => name)
         arguments === nothing || (params["arguments"] = arguments)
-        JSON3.read(codeunits(process_message(server, state, JSON3.write(Dict(
+        JSON.parse(codeunits(process_message(server, state, JSON.json(Dict(
             "jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => params)))))
     end
 
@@ -51,7 +51,7 @@ end
         @test legacy_call(server, state, 3, "collector").result.content[1].text == "1"
         @test legacy_call(server, state, 4, "collector").result.content[1].text == "1"
         @test isempty(collector.parameters[1].default)
-        listed = JSON3.read(codeunits(process_message(server, state,
+        listed = JSON.parse(codeunits(process_message(server, state,
             """{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}""")))
         listed_collector = only(t for t in listed.result.tools if t.name == "collector")
         @test isempty(listed_collector.inputSchema.properties.tags.default)
@@ -194,7 +194,7 @@ end
             send(text) = begin
                 reply = process_message(server, state, text)
                 task_local_storage(:mcp_suppress_log_notifications, false)
-                JSON3.read(codeunits(reply))
+                JSON.parse(codeunits(reply))
             end
             send("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
             (send("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"late","arguments":{}}}"""),
@@ -261,7 +261,7 @@ end
                          "/.well-known/oauth-protected-resource/mcp")
                 r = get(path)
                 @test r.status == 200
-                @test JSON3.read(r.body).resource == "https://mcp.example.test/mcp/"
+                @test JSON.parse(r.body).resource == "https://mcp.example.test/mcp/"
             end
             @test get("/elsewhere/.well-known/oauth-protected-resource").status == 404
 
@@ -271,12 +271,12 @@ end
                 r = post(body)
                 @test time() - t0 < 3
                 @test r.status == 400
-                @test JSON3.read(r.body).error.code == -32700
+                @test JSON.parse(r.body).error.code == -32700
             end
 
             # An initialize the server refuses starts no session; the next good one does
             refused = post("""{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":7}}""")
-            @test haskey(JSON3.read(refused.body), :error)
+            @test haskey(JSON.parse(refused.body), :error)
             @test HTTP.header(refused, "Mcp-Session-Id", "") == ""
             @test transport.session_id === nothing
             # An initialize sent as a notification is no handshake and starts none either
@@ -285,13 +285,13 @@ end
             @test HTTP.header(notified, "Mcp-Session-Id", "") == ""
             @test transport.session_id === nothing
             accepted = post("""{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}""")
-            @test haskey(JSON3.read(accepted.body), :result)
+            @test haskey(JSON.parse(accepted.body), :result)
             session = HTTP.header(accepted, "Mcp-Session-Id", "")
             @test !isempty(session)
 
             # With a session started, a refused initialize is not told its id, and the session stays
             refused = post("""{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":7}}""")
-            @test haskey(JSON3.read(refused.body), :error)
+            @test haskey(JSON.parse(refused.body), :error)
             @test HTTP.header(refused, "Mcp-Session-Id", "") == ""
             notified = post("""{"jsonrpc":"2.0","method":"initialize","params":{}}""")
             @test HTTP.header(notified, "Mcp-Session-Id", "") == ""

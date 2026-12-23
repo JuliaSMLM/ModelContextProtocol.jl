@@ -130,22 +130,31 @@ const REQUEST_LOG_MESSAGE = "request completed"
 A value attached to a log record, as a client is shown it. An exception can hold the
 server's own values, so it becomes its type's name, with its text only when that was
 written to be read (see `AuthoredError`). The same holds inside the forms Julia code logs
-one in: `(exception, backtrace)` and the stack of `current_exceptions()`.
+one in: `(exception, backtrace)` and the stack of `current_exceptions()`. A value of a type
+with a StructTypes mapping is shown in its mapped form, so a field the type excludes is not.
 
 # Arguments
 - `value`: The value, or the message itself
 
 # Returns
-- `Any`: What to write in its place; `value` when it holds no exception
+- `Any`: What to write in its place; `value` when it holds neither
 """
-client_value(value) = value
+function client_value(value)
+    try
+        shown, found = mapped_wire_value(value, true)
+        found ? JSON.json(shown) : value
+    catch
+        # The mapping, or its result, cannot be written: nothing of the value is shown
+        string(nameof(typeof(value)))
+    end
+end
 client_value(e::Exception) = e isa AuthoredError ? log_value_string(e) : string(nameof(typeof(e)))
 # What was thrown comes first, and need not be an Exception
 client_value(t::Tuple{Any,Union{Vector{<:Union{Ptr{Nothing},Base.InterpreterIP}},Vector{Base.StackTraces.StackFrame}}}) =
     t[1] isa Exception ? client_value(t[1]) : string(nameof(typeof(t[1])))
-client_value(t::Tuple) = any(v -> v isa Exception, t) ? map(client_value, t) : t
+client_value(t::Tuple) = any(v -> v isa Exception, t) ? map(client_value, t) : @invoke client_value(t::Any)
 client_value(s::Base.ExceptionStack) = join((client_value((x.exception, x.backtrace)) for x in s), ", caused by ")
-client_value(v::AbstractVector) = any(x -> x isa Exception, v) ? Any[client_value(x) for x in v] : v
+client_value(v::AbstractVector) = any(x -> x isa Exception, v) ? Any[client_value(x) for x in v] : @invoke client_value(v::Any)
 
 """
     client_may_see(level, message, _module) -> Bool
@@ -266,7 +275,7 @@ function format_log_notification(level, message, _module, filepath, line; kwargs
     end
 
     buf = IOBuffer()
-    JSON3.write(buf, log_message)
+    JSON.json(buf, log_message)
     (mcp_level, valid_utf8(String(take!(buf))))
 end
 
@@ -297,7 +306,7 @@ Format and output log messages according to the MCP protocol format.
 function Logging.handle_message(logger::MCPLogger, level, message, _module, group, id,
                               filepath, line; kwargs...)
     # Reentrancy guard FIRST: everything below — string(message), string(v) on kwarg
-    # values, JSON3.write, is_connected, the transport send — can invoke user-defined
+    # values, JSON.json, is_connected, the transport send — can invoke user-defined
     # show methods or transport code that logs, re-entering this function. A recursive
     # record gets a minimal fixed fallback line (still gated by the operator's level:
     # a record that would not have printed must not leave a marker either): no

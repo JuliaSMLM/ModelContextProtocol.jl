@@ -18,7 +18,7 @@ end
 
 @testset "A display name does not satisfy the allowlist" begin
     b64(s) = replace(base64encode(s), "+" => "-", "/" => "_", "=" => "")
-    token(claims) = b64("""{"alg":"RS256"}""") * "." * b64(JSON3.write(merge(Dict{String,Any}(
+    token(claims) = b64("""{"alg":"RS256"}""") * "." * b64(JSON.json(merge(Dict{String,Any}(
         "iss" => "https://issuer.example", "aud" => "my-mcp",
         "exp" => round(Int, datetime2unix(now(UTC))) + 3600), claims))) * ".sig"
     auth = create_auth_middleware(OAuthConfig(issuer = "https://issuer.example", audience = "my-mcp");
@@ -53,18 +53,18 @@ end
         limited[] === :attempts && return HTTP.Response(403, """{"message":"Maximum number of login attempts exceeded"}""")
         limited[] === :unprocessed && return HTTP.Response(422, "{}")
         limited[] === :unreadable && return HTTP.Response(200, "<html>")
-        limited[] === :other_app && return HTTP.Response(200, JSON3.write(Dict(
+        limited[] === :other_app && return HTTP.Response(200, JSON.json(Dict(
             "app" => Dict("client_id" => "other-app"), "user" => Dict("login" => "alice", "id" => 7))))
         user = Dict("login" => "alice", "id" => 7)
         if request.target == "/user"
             token = replace(HTTP.header(request, "Authorization"), "Bearer " => "")
-            return haskey(issued_to, token) ? HTTP.Response(200, JSON3.write(user)) : HTTP.Response(401, "{}")
+            return haskey(issued_to, token) ? HTTP.Response(200, JSON.json(user)) : HTTP.Response(401, "{}")
         elseif request.target == "/applications/own-app/token"
             HTTP.header(request, "Authorization") == "Basic " * base64encode("own-app:s3cret") ||
                 return HTTP.Response(401, "{}")
-            token = JSON3.read(String(request.body)).access_token
+            token = JSON.parse(String(request.body)).access_token
             return get(issued_to, token, "") == "own-app" ?
-                HTTP.Response(200, JSON3.write(Dict("app" => Dict("client_id" => "own-app"), "user" => user))) :
+                HTTP.Response(200, JSON.json(Dict("app" => Dict("client_id" => "own-app"), "user" => user))) :
                 HTTP.Response(404, "{}")
         end
         HTTP.Response(404, "{}")
@@ -112,7 +112,7 @@ end
     released = Base.Event()
     answer = function (request)
         silent[] && wait(released)
-        HTTP.Response(200, JSON3.write(Dict("active" => true, "iss" => "https://issuer.example",
+        HTTP.Response(200, JSON.json(Dict("active" => true, "iss" => "https://issuer.example",
                                             "aud" => "my-mcp", "sub" => "u1")))
     end
     with_service(answer) do url
