@@ -172,18 +172,19 @@ _tasks_msg(server, state, s) = process_message(server, state, s)
             task_support=:optional)
         server, state, buf, _ = _tasks_test_server(tools=[boom, toolerr])
 
-        # handler exception -> failed; tasks/result returns the JSON-RPC error
+        # handler exception -> failed; tasks/result returns the result that says so
         c1 = JSON.parse(_tasks_msg(server, state,
             """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"boom","task":{}}}"""))
         tid1 = String(c1.result.task.taskId)
         @test _tasks_wait_for(() -> get_task(server.tasks, tid1, nothing).status == "failed")
-        g = JSON.parse(_tasks_msg(server, state,
-            """{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"$tid1"}}"""))
-        @test occursin("kaboom", g.result.statusMessage)
         r = JSON.parse(_tasks_msg(server, state,
             """{"jsonrpc":"2.0","id":4,"method":"tasks/result","params":{"taskId":"$tid1"}}"""))
-        @test r.error.code == -32603
-        @test occursin("kaboom", r.error.message)
+        @test r.result.isError
+        @test occursin("kaboom", r.result.content[1].text)
+        # The status holds a general sentence: tasks/list shows it to every token of the user
+        g = JSON.parse(_tasks_msg(server, state,
+            """{"jsonrpc":"2.0","id":3,"method":"tasks/get","params":{"taskId":"$tid1"}}"""))
+        @test !occursin("kaboom", g.result.statusMessage)
 
         # CallToolResult(is_error=true) -> failed, but tasks/result returns the payload
         c2 = JSON.parse(_tasks_msg(server, state,

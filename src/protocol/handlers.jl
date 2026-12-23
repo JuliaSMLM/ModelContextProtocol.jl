@@ -1589,8 +1589,8 @@ Handle requests to call a specific tool with the provided parameters.
 - `params::CallToolParams`: Parameters containing the tool name and arguments
 
 # Returns
-- `HandlerResult`: Contains either the tool execution results or an error if the tool
-  is not found or execution fails
+- `HandlerResult`: Contains the tool's result, which is marked `is_error` when the call
+  failed, or an error if the request is not one the tool can be called with
 """
 function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerResult
     # Find the tool by name
@@ -1630,17 +1630,8 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
         end
     end
 
-    # Apply default values to arguments if not provided
+    # As the client sent them: `execute_tool_call` checks them and adds the defaults
     args = isnothing(params.arguments) ? Dict{String,Any}() : copy(params.arguments)
-
-    # Apply defaults for parameters that have them. Each call gets its own copy:
-    # a handler that changes a mutable default (push! to a vector) must not change
-    # it for the next caller or in the schema tools/list reports
-    for param in tool.parameters
-        if !isnothing(param.default) && !haskey(args, param.name)
-            args[param.name] = deepcopy(param.default)
-        end
-    end
 
     # Tasks EXTENSION (SEP-2663, modern era). Server-directed: with the extension
     # declared in this request's _meta clientCapabilities, a task-capable tool runs
@@ -1735,12 +1726,56 @@ function handle_call_tool(ctx::RequestContext, params::CallToolParams)::HandlerR
     end
 end
 
+# An entry of a schema an author wrote, whose names may be symbols
+schema_field(d::NamedTuple, key::String) = get(d, Symbol(key), nothing)
+schema_field(d::AbstractDict, key::String) = get(() -> get(d, Symbol(key), nothing), d, key)
+schema_field(_, ::String) = nothing
+
+"""
+    add_defaults!(tool::MCPTool, args::AbstractDict) -> AbstractDict
+
+Add the default of each parameter a call leaves out. Each call gets its own copy: a handler
+that changes a default (`push!` to a vector) must not change it for the next caller or in
+the schema `tools/list` gives.
+
+# Arguments
+- `tool::MCPTool`: The tool
+- `args::AbstractDict`: The arguments the client sent; the defaults are added to it
+
+# Returns
+- `AbstractDict`: `args`
+"""
+function add_defaults!(tool::MCPTool, args::AbstractDict)
+    for param in tool.parameters
+        if !isnothing(param.default) && !haskey(args, param.name)
+            args[param.name] = deepcopy(param.default)
+        end
+    end
+    args
+end
+
+"""
+    required_arguments(tool::MCPTool) -> Vector{String}
+
+Name the arguments a tool requires: those of `parameters` declared `required`, or the
+top-level `required` list of a tool that gives its own `input_schema`.
+
+# Arguments
+- `tool::MCPTool`: The tool
+
+# Returns
+- `Vector{String}`: The names
+"""
+function required_arguments(tool::MCPTool)::Vector{String}
+    tool.input_schema === nothing && return String[p.name for p in tool.parameters if p.required]
+    listed = schema_field(tool.input_schema, "required")
+    listed isa Union{AbstractVector,AbstractSet,Tuple} ? String[string(n) for n in listed] : String[]
+end
+
 """
     missing_arguments(tool::MCPTool, args::AbstractDict) -> Vector{String}
 
-Name the required arguments a call leaves out, defaults already applied: those of
-`parameters` declared `required`, or the top-level `required` list of a tool that gives
-its own `input_schema`.
+Name the required arguments a call leaves out, defaults already applied.
 
 # Arguments
 - `tool::MCPTool`: The tool
@@ -1749,35 +1784,118 @@ its own `input_schema`.
 # Returns
 - `Vector{String}`: The missing names, empty when the call has them all
 """
-function missing_arguments(tool::MCPTool, args::AbstractDict)::Vector{String}
-    required = if tool.input_schema === nothing
-        String[p.name for p in tool.parameters if p.required]
+missing_arguments(tool::MCPTool, args::AbstractDict)::Vector{String} =
+    filter!(name -> !haskey(args, name), required_arguments(tool))
+
+"""
+    json_type_name(value) -> Union{String,Nothing}
+
+Name the JSON type of an argument, `nothing` for a value no JSON text gives.
+
+# Arguments
+- `value`: The argument
+
+# Returns
+- `Union{String,Nothing}`: `null`, `boolean`, `integer`, `number`, `string`, `array` or
+  `object`; a whole number is an `integer` however it is written
+"""
+json_type_name(::Union{Nothing,Missing}) = "null"
+json_type_name(::Bool) = "boolean"
+json_type_name(x::Real) = isinteger(x) ? "integer" : "number"
+json_type_name(::AbstractString) = "string"
+json_type_name(::Union{AbstractVector,Tuple}) = "array"
+json_type_name(::AbstractDict) = "object"
+json_type_name(_) = nothing
+
+const JSON_TYPE_NAMES = ("null", "boolean", "integer", "number", "string", "array", "object")
+
+"""
+    declared_types(tool::MCPTool) -> LittleDict{String,Vector{String}}
+
+List the JSON types a tool allows for each argument it describes: the `type` of each of its
+`parameters`, or of each entry in the top-level `properties` of a tool that gives its own
+`input_schema`. An argument with no `type`, or with one that JSON Schema does not have, is
+left out. Of two parameters with one name the last counts, as in the schema `tools/list`
+gives.
+
+# Arguments
+- `tool::MCPTool`: The tool
+
+# Returns
+- `LittleDict{String,Vector{String}}`: The allowed types of each argument, by its name
+"""
+function declared_types(tool::MCPTool)::LittleDict{String,Vector{String}}
+    listed = if tool.input_schema === nothing
+        Any[p.name => p.type for p in tool.parameters]
     else
-        listed = get(tool.input_schema, "required", get(tool.input_schema, :required, nothing))
-        listed isa Union{AbstractVector,Tuple} ? String[string(n) for n in listed] : String[]
+        properties = schema_field(tool.input_schema, "properties")
+        properties isa Union{AbstractDict,NamedTuple} ?
+            Any[string(k) => schema_field(v, "type") for (k, v) in pairs(properties)] : Any[]
     end
-    filter!(name -> !haskey(args, name), required)
+    declared = LittleDict{String,Vector{String}}()
+    for (name, type) in listed
+        types = type isa Union{AbstractString,Symbol} ? [string(type)] :
+                type isa Union{AbstractVector,AbstractSet,Tuple} ? String[string(t) for t in type] : String[]
+        if isempty(types) || !all(in(JSON_TYPE_NAMES), types)
+            delete!(declared, name)
+        else
+            declared[name] = types
+        end
+    end
+    declared
+end
+
+"""
+    mistyped_arguments(tool::MCPTool, args::AbstractDict) -> Vector{String}
+
+Describe the arguments whose JSON type is not the one the tool declares. Only the top-level
+type is compared: the entries of a list or an object are the handler's to check. A `null`
+for an argument that is not required is let through.
+
+# Arguments
+- `tool::MCPTool`: The tool
+- `args::AbstractDict`: The arguments the client sent, without the defaults: an author may
+  keep one that the declared type does not describe
+
+# Returns
+- `Vector{String}`: One text for each, such as ``Argument `n` must be of type integer, got string``
+"""
+function mistyped_arguments(tool::MCPTool, args::AbstractDict)::Vector{String}
+    required = required_arguments(tool)
+    problems = String[]
+    for (name, types) in declared_types(tool)
+        haskey(args, name) || continue
+        value = args[name]
+        given = json_type_name(value)
+        (given === nothing || given in types || (given == "integer" && "number" in types)) && continue
+        given == "null" && !(name in required) && continue
+        push!(problems, "Argument `$name` must be of type $(join(types, " or ")), got $given")
+    end
+    problems
 end
 
 """
     execute_tool_call(tool::MCPTool, args::AbstractDict, ctx::RequestContext)
-        -> Union{CallToolResult,ErrorInfo}
+        -> Union{CallToolResult,InputRequired,ErrorInfo}
 
 Run a tool handler and normalize its return value to a `CallToolResult` (applying the
-documented convenience conversions and `return_type` validation), an `InputRequired`
-(passed through verbatim for the MRTR layer to convert), or an `ErrorInfo` when
-execution throws. Shared by the synchronous `tools/call` path and background
+documented convenience conversions and `return_type` validation) or an `InputRequired`
+(passed through verbatim for the MRTR layer to convert). Arguments that are missing or of
+the wrong type, and a handler that throws, give a `CallToolResult` with `is_error`; only a
+[`ProtocolFailure`](@ref) gives an `ErrorInfo`. Shared by the synchronous `tools/call` path and background
 task-augmented executions.
 """
 function execute_tool_call(tool::MCPTool, args::AbstractDict,
-                           ctx::RequestContext)::Union{CallToolResult,ErrorInfo,InputRequired}
+                           ctx::RequestContext)::Union{CallToolResult,InputRequired,ErrorInfo}
     try
         # Reported inside the result, as the specification asks for input errors: that is
         # what the model reads, and it can correct the call
+        problems = mistyped_arguments(tool, args)
+        args = add_defaults!(tool, args)
         absent = missing_arguments(tool, args)
-        isempty(absent) || return CallToolResult(is_error = true, content = Dict{String,Any}[
-            Dict{String,Any}("type" => "text",
-                             "text" => "Missing required argument$(length(absent) > 1 ? "s" : ""): $(join(absent, ", "))")])
+        isempty(absent) ||
+            pushfirst!(problems, "Missing required argument$(length(absent) > 1 ? "s" : ""): $(join(absent, ", "))")
+        isempty(problems) || return tool_error_result(join(problems, "\n"))
 
         # Call the tool handler. Handlers may opt into a context-aware form
         # `handler(args, ctx)` to access the RequestContext — `ctx.authenticated_user`,
@@ -1788,7 +1906,10 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
 
         # Check if the handler returned a complete CallToolResult
         if result isa CallToolResult
-            # Handler returned a complete result, use it directly
+            # Handler returned a complete result, use it directly. Its structured content is
+            # written once here: a value JSON does not have, such as NaN, throws while the
+            # failure can still be told to the model
+            result.structured_content === nothing || wire_json(result.structured_content)
             return result
         end
 
@@ -1849,12 +1970,60 @@ function execute_tool_call(tool::MCPTool, args::AbstractDict,
             is_error=false
         )
     catch e
-        ErrorInfo(
-            code=ErrorCodes.INTERNAL_ERROR,
-            message=tool_failure_message(e)
-        )
+        e isa ProtocolFailure && return e.error
+        # Inside the result too: a JSON-RPC error may never reach the model
+        tool_error_result(tool_failure_message(e))
     end
 end
+
+"""
+    call_succeeded(result::HandlerResult) -> Bool
+
+Tell whether a request was answered with neither a JSON-RPC error nor a tool result marked
+`is_error`: the `ok` of the request log.
+
+# Arguments
+- `result::HandlerResult`: What the request's handler gave
+
+# Returns
+- `Bool`: `true` when nothing failed
+"""
+function call_succeeded(result::HandlerResult)::Bool
+    result.error === nothing || return false
+    answer = result.response isa JSONRPCResponse ? result.response.result : nothing
+    !(answer isa CallToolResult && answer.is_error)
+end
+
+"""
+    ProtocolFailure(error::ErrorInfo)
+
+Thrown inside a tool's handler by [`task_await_input`](@ref) when the client did not declare
+that it can answer the question. A handler may catch it and go on without the answer; when it
+does not, the call ends with `error` as its JSON-RPC error, and not with a tool result marked
+`isError` as for any other exception.
+
+# Fields
+- `error::ErrorInfo`: The JSON-RPC error, with its `code` (-32021), `message` and `data`
+"""
+struct ProtocolFailure <: Exception
+    error::ErrorInfo
+end
+
+Base.showerror(io::IO, e::ProtocolFailure) = print(io, e.error.message)
+
+"""
+    tool_error_result(text::AbstractString) -> CallToolResult
+
+Report a failed tool call to the model: a result marked `isError` that holds `text`.
+
+# Arguments
+- `text::AbstractString`: What went wrong
+
+# Returns
+- `CallToolResult`: The result
+"""
+tool_error_result(text::AbstractString)::CallToolResult = CallToolResult(is_error = true,
+    content = Dict{String,Any}[Dict{String,Any}("type" => "text", "text" => String(text))])
 
 """
     AuthoredError
@@ -2542,7 +2711,7 @@ function handle_request(server::Server, state::ServerState, request::Request;
 
         # Request-lifecycle log line: quiet by default (Debug); enable at runtime with
         # logging/setLevel "debug" to see method/id/duration/outcome per request
-        @debug REQUEST_LOG_MESSAGE method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
+        @debug REQUEST_LOG_MESSAGE method=request.method id=request.id duration_ms=round((time() - request_start) * 1000; digits=2) ok=call_succeeded(result)
 
         # Return response or error. A deferred result (e.g. a blocking tasks/result)
         # returns nothing: the response will be delivered later via deliver_response.

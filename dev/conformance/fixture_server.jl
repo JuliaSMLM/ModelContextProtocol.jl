@@ -404,7 +404,9 @@ tools = [
         handler = (args, ctx) -> begin
             task_detach(ctx)
             sleep(0.5)
-            error("protocol_error_job: simulated internal failure")
+            # A thrown error is a tool error, which completes the task. A question returned
+            # after the call became a task has no answer to travel in: a protocol error
+            InputRequired(Dict("q" => elicit_request("protocol_error_job")))
         end),
     MCPTool(
         name = "test_header_param",

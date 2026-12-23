@@ -77,7 +77,9 @@
                 state = get_task_as("sk-owner")
             end
             @test state.result.status == "failed"
-            @test occursin("error-text-of-the-owner", state.result.statusMessage)
+            ended = JSON.parse(codeunits(String(post("sk-owner",
+                """{"jsonrpc":"2.0","id":5,"method":"tasks/result","params":{"taskId":"$tid"}}""").body)))
+            @test occursin("error-text-of-the-owner", ended.result.content[1].text)
             @test get_task_as("sk-other").error.code == -32602
 
             # A message put on the stream afterwards arrives, so the stream is live

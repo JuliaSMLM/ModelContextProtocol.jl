@@ -48,6 +48,95 @@
     @test isempty(ran)
 end
 
+@testset "A failing call is a result the model reads" begin
+    got = Ref{Any}()
+    tool(name; kw...) = MCPTool(; name = name, description = "d",
+        handler = args -> (got[] = args; "ran"), kw...)
+    param(name, type; kw...) = ToolParameter(; name = name, description = "d", type = type, kw...)
+    kinds = ("string", "number", "integer", "boolean", "array", "object")
+    server = mcp_server(name = "types", version = "1", tools = [
+        tool("all"; parameters = [param(k, k) for k in kinds]),
+        tool("needed"; parameters = [param("a", "string"; required = true), param("n", "integer"; required = true)]),
+        tool("odd"; parameters = [param("f", "float"), param("d", "string"; default = 5),
+                                  param("z", "integer"; default = 0)]),
+        tool("twice"; parameters = [param("n", "string"), param("n", "integer")]),
+        tool("named"; input_schema = Dict{String,Any}("type" => "object",
+            "properties" => (n = (type = "integer",), m = (type = Set(["integer", "null"]),)))),
+        tool("schema"; input_schema = Dict{String,Any}("type" => "object", "required" => ["id"], "properties" => Dict(
+            "id" => Dict("type" => "integer"), "either" => Dict("type" => ["number", "string"]),
+            "nullable" => Dict("type" => ["string", "null"]), "any" => Dict("description" => "d"), "odd" => true))),
+        tool("symbols"; input_schema = Dict{String,Any}("type" => "object",
+            "properties" => Dict(:n => Dict(:type => :integer)))),
+        tool("set"; input_schema = Dict{String,Any}("type" => "object", "required" => Set(["id"]),
+            "properties" => Dict("id" => Dict("type" => "integer")))),
+        MCPTool(name = "nan", description = "d", parameters = [], handler = args -> CallToolResult(
+            content = Dict{String,Any}[], structured_content = Dict("mean" => NaN))),
+        MCPTool(name = "throws", description = "d", parameters = [], handler = args -> error("boom")),
+        MCPTool(name = "bug", description = "d", parameters = [], handler = args -> sqrt("secret")),
+        MCPTool(name = "wrong", description = "d", parameters = [], return_type = ImageContent, handler = args -> "text")])
+    ask(name, args; modern) = JSON.parse(process_message(server, ServerState(), """{"jsonrpc":"2.0","id":1,\
+        "method":"tools/call","params":{"name":"$name","arguments":$args$(!modern ? "" : ""","_meta":{\
+        "io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}""")}}"""))
+
+    for modern in (false, true)
+        call(name, args) = ask(name, args; modern).result
+        # Each kind of value against each declared type
+        values = ("string" => "\"5\"", "number" => "1.5", "integer" => "10.0", "integer" => "7",
+                  "integer" => "123456789012345678901234567890", "boolean" => "true", "array" => "[1]", "object" => "{}")
+        for (given, text) in values, declared in kinds
+            r = call("all", """{"$declared":$text}""")
+            fits = given == declared || (given == "integer" && declared == "number")
+            @test r.isError == !fits
+            fits || @test r.content[1].text == "Argument `$declared` must be of type $declared, got $given"
+        end
+        # A null: let through unless the argument is required
+        @test !call("all", """{"string":null}""").isError && got[]["string"] === nothing
+        @test call("needed", """{"a":null,"n":1}""").content[1].text == "Argument `a` must be of type string, got null"
+        # All that is wrong is said at once, and the handler does not run
+        got[] = :not_run
+        @test call("needed", """{"n":"x"}""").content[1].text ==
+              "Missing required argument: a\nArgument `n` must be of type integer, got string"
+        @test got[] === :not_run
+        # A type JSON Schema does not have is not compared, nor an author's own default
+        @test !call("odd", """{"f":"x"}""").isError
+        @test got[]["d"] == 5
+        @test call("odd", """{"d":5}""").isError
+        @test call("odd", """{"z":false}""").isError   # equal to the default for Julia
+        # Of two parameters with one name the last is the one tools/list shows
+        @test !call("twice", """{"n":7}""").isError
+        @test call("twice", """{"n":"7"}""").isError
+        @test call("named", """{"n":"1"}""").isError && call("named", """{"m":"1"}""").isError
+        @test !call("named", """{"n":1,"m":null}""").isError
+
+        @test !call("schema", """{"id":1,"either":"x","nullable":null,"any":[1],"odd":2,"more":3}""").isError
+        @test !call("schema", """{"id":1,"either":2}""").isError
+        @test call("schema", """{"id":1,"either":true}""").content[1].text ==
+              "Argument `either` must be of type number or string, got boolean"
+        @test call("schema", """{"id":"1"}""").isError
+        @test call("symbols", """{"n":"1"}""").isError
+        @test call("set", "{}").content[1].text == "Missing required argument: id"
+
+        # A handler that throws, and one whose value does not fit its return_type
+        thrown = ask("throws", "{}"; modern)
+        @test !haskey(thrown, "error") && thrown.result.isError
+        @test occursin("boom", thrown.result.content[1].text)
+        bug = call("bug", "{}")
+        @test bug.isError && bug.content[1].text == "Tool execution failed: MethodError"
+        @test call("wrong", "{}").isError
+        # Structured content that JSON cannot hold
+        nan = ask("nan", "{}"; modern)
+        @test !haskey(nan, "error") && nan.result.isError
+        @test occursin("NaN", nan.result.content[1].text) && !haskey(nan.result, "structuredContent")
+        # The request log still says that the call failed
+        for (name, ok) in (("throws", false), ("all", true), ("none", false))
+            logs, _ = Test.collect_test_logs(() -> ask(name, "{}"; modern); min_level = Logging.Debug)
+            @test only(l for l in logs if l.message == "request completed").kwargs[:ok] == ok
+        end
+        # A tool that does not exist stays a protocol error
+        @test haskey(ask("none", "{}"; modern), "error")
+    end
+end
+
 @testset "A task that runs longer than its ttl" begin
     MCP = ModelContextProtocol
     store = TaskStore()

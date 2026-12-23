@@ -132,6 +132,7 @@ client_supports
 task_detach
 task_await_input
 TaskCancelledException
+ProtocolFailure
 ```
 
 ## Protocol Version Negotiation

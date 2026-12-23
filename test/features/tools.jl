@@ -598,6 +598,6 @@ end
         ctx = RequestContext(server = server, request_id = 4)
         result = handle_call_tool(ctx, CallToolParams(name = "typed_mismatch_tool", arguments = nothing))
 
-        @test !isnothing(result.error)
+        @test result.response.result.is_error
     end
 end

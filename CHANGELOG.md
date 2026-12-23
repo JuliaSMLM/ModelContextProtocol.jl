@@ -60,6 +60,37 @@ What a client's message may hold:
   values nested more than 512 deep are refused before a handler runs; the first two say
   where. So are numbers JSON does not allow, such as `01`, and text after the message.
 
+A failing tool call is a result, as the specification asks, so that the model reads what
+went wrong and can correct its call:
+
+- A handler that throws gives a result with `isError: true` that holds the message. It was
+  the JSON-RPC error -32603, which many clients do not show to the model. What the message
+  tells is unchanged. A client that looked for the error reads `isError` instead. A task of
+  the 2026-07-28 protocol whose handler throws ends as `completed` with that result, and not
+  as `failed`; a task of an older session ends as `failed` as before, `tasks/result` gives
+  the result, and its `statusMessage` is a general sentence.
+  The same holds for a value that does not fit the tool's `return_type`, and for a returned
+  `Dict` that cannot be written as JSON. In the debug record `request completed`, `ok` is
+  still `false` for such a call, and now also for a result the handler itself marked
+  `is_error`.
+- `task_await_input` with a question the client did not declare support for throws a
+  `ProtocolFailure`, which is exported, and no longer an `ArgumentError`. A handler that
+  caught the `ArgumentError` to go on without an answer catches the new type, or asks
+  `client_supports(ctx, request)` first. Uncaught, it fails the task with the error -32021
+  that names the capability, as an `InputRequired` does. It was -32603.
+- An argument of another JSON type than the one its tool declares is answered with such a
+  result, and the handler does not run: ``Argument `n` must be of type integer, got string``.
+  Only the type of the argument itself is compared. A `null` for a required argument is
+  refused in the same way, unless its declared types include `null`; the handler used to
+  get `nothing`. A `null` for an argument that is not required still reaches it as
+  `nothing`. A handler that also took, say, a number
+  as text declares both in its `input_schema`: `"type" => ["number", "string"]`.
+- The `required` list of an `input_schema` also counts when it is a Julia `Set`. It was
+  ignored, so a call without the argument reached the handler.
+- A `CallToolResult` whose `structured_content` cannot be written as JSON, for example
+  because it holds a `NaN`, gives such a result too. It was the error -32603, and a task with
+  such a result answered every `tasks/get` with an error.
+
 ### Fixed
 
 - A log record that holds a value whose StructTypes mapping excludes a field no longer shows

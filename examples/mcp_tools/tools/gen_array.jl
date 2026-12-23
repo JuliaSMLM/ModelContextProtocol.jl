@@ -27,16 +27,8 @@ julia_gen_array = MCPTool(
         )
     ],
     handler = params -> begin
-        # Parse or convert the size parameter explicitly
-        name = params["name"]
-        # handle if size is string
-        if typeof(params["size"]) == String
-            sz = parse(Int, params["size"])
-        else
-            sz = params["size"]
-        end
-        
-        result = gen_2d_array(name, sz)
+        # Both are given and of the declared types: a call that is not never gets here
+        result = gen_2d_array(params["name"], params["size"])
         TextContent(
             type = "text",
             text = JSON.json(result)

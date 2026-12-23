@@ -198,14 +198,14 @@ _ext_tools() = [
         g2 = _ext_get(server, state, tid2)
         @test g2["result"]["result"]["isError"] == true
 
-        # thrown error -> failed with the JSON-RPC error inlined, no result
+        # thrown error -> a tool error too: completed, with the message in the result
         _ext_call(server, state, "boom"; id=23)
         tid3 = _ext_deferred_response(buf, 23)["result"]["taskId"]
-        @test _ext_wait_for(() -> _ext_get(server, state, tid3)["result"]["status"] == "failed")
+        @test _ext_wait_for(() -> _ext_get(server, state, tid3)["result"]["status"] == "completed")
         g3 = _ext_get(server, state, tid3)
-        @test g3["result"]["error"]["code"] == -32603
-        @test occursin("kapow", g3["result"]["error"]["message"])
-        @test !haskey(g3["result"], "result")
+        @test g3["result"]["result"]["isError"] == true
+        @test occursin("kapow", g3["result"]["result"]["content"][1]["text"])
+        @test !haskey(g3["result"], "error")
     end
 
     @testset "immediate-result shortcut and sync fall-through" begin
@@ -482,10 +482,25 @@ _ext_tools() = [
         @test _ext_call(server, state, "ugly"; id=131) === nothing
         tid = _ext_deferred_response(buf, 131)["result"]["taskId"]
         # The exception's show throws through every message interpolation; the
-        # task must still terminalize as failed instead of polling forever
+        # task must still end, with a result that says so, instead of polling forever
+        @test _ext_wait_for(() -> _ext_get(server, state, tid)["result"]["status"] == "completed")
+        g = _ext_get(server, state, tid)
+        @test g["result"]["result"]["isError"] == true
+        @test occursin("_ExtUglyException", g["result"]["result"]["content"][1]["text"])
+    end
+
+    @testset "a protocol error fails the task" begin
+        # A question returned after the call became a task has no answer to travel in
+        asks = MCPTool(name="asks", description="d", parameters=[], task_support=:optional,
+            handler=(args, ctx) -> (task_detach(ctx); InputRequired(Dict("q" => elicit_request("Q?")))))
+        server, state, buf = _ext_test_server(tools=[asks])
+        @test _ext_call(server, state, "asks"; id=132) === nothing
+        tid = _ext_deferred_response(buf, 132)["result"]["taskId"]
         @test _ext_wait_for(() -> _ext_get(server, state, tid)["result"]["status"] == "failed")
         g = _ext_get(server, state, tid)
-        @test occursin("_ExtUglyException", g["result"]["error"]["message"])
+        @test g["result"]["error"]["code"] == -32600
+        @test occursin("input_required", g["result"]["error"]["message"])
+        @test !haskey(g["result"], "result")
     end
 
     @testset "task record published before fallible delivery (Codex r3 B1)" begin
@@ -730,26 +745,53 @@ _ext_tools() = [
                 task_await_input(ctx, elicit_request("Proceed?"))
                 TextContent(text="unreachable")
             end)
-        server, state, buf = _ext_test_server(tools=[confirmer, no_detach])
+        falls_back = MCPTool(name="falls_back", description="d", parameters=[],
+            task_support=:optional,
+            handler=(args, ctx) -> begin
+                task_detach(ctx)
+                try
+                    task_await_input(ctx, elicit_request("Proceed?"))
+                catch e
+                    e isa ProtocolFailure || rethrow()
+                    TextContent(text="default used, code $(e.error.code)")
+                end
+            end)
+        nan = MCPTool(name="nan", description="d", parameters=[], task_support=:optional,
+            handler=(args, ctx) -> (task_detach(ctx); CallToolResult(content=Dict{String,Any}[],
+                structured_content=Dict("mean" => NaN))))
+        server, state, buf = _ext_test_server(tools=[confirmer, no_detach, falls_back, nan])
         elicit_caps = Dict{String,Any}(
             "elicitation" => Dict{String,Any}(),
             "extensions" => Dict{String,Any}("io.modelcontextprotocol/tasks" => Dict{String,Any}()))
 
         # The creating request never declared elicitation: the server must not
-        # surface the request — the await throws and the task fails
+        # surface the request — the await throws, and the task fails with the same
+        # error a question returned before the task began gets
         @test _ext_call(server, state, "confirmer"; id=241) === nothing  # _EXT_CAPS: no elicitation
         tid = _ext_deferred_response(buf, 241)["result"]["taskId"]
         @test _ext_wait_for(() -> _ext_get(server, state, tid)["result"]["status"] == "failed")
         g = _ext_get(server, state, tid)
-        @test g["result"]["error"]["code"] == -32603
-        @test occursin("capability", g["result"]["error"]["message"])
+        @test g["result"]["error"]["code"] == -32021
+        @test g["result"]["error"]["data"]["requiredCapabilities"] == Dict("elicitation" => Dict("form" => Dict()))
+
+        # A handler may catch that and go on without the answer; and a result JSON cannot
+        # hold ends the task with an error the client can read
+        for (name, id, failed, text) in (("falls_back", 242, false, "default used, code -32021"),
+                                         ("nan", 243, true, "NaN"))
+            @test _ext_call(server, state, name; id=id) === nothing
+            task = _ext_deferred_response(buf, id)["result"]["taskId"]
+            @test _ext_wait_for(() -> _ext_get(server, state, task)["result"]["status"] == "completed")
+            result = _ext_get(server, state, task)["result"]["result"]
+            @test get(result, "isError", false) == failed
+            @test occursin(text, result["content"][1]["text"])
+        end
 
         # Awaiting before detaching is a handler bug, answered as a tool error
         # (the MRTR round is the pre-detach input mechanism)
         @test _ext_call(server, state, "no_detach"; caps=elicit_caps, id=251) === nothing
         resp = _ext_deferred_response(buf, 251)
-        @test resp["error"]["code"] == -32603
-        @test occursin("task_detach", resp["error"]["message"])
+        @test resp["result"]["isError"] == true
+        @test occursin("task_detach", resp["result"]["content"][1]["text"])
     end
 
     @testset "mid-task input: registered requests are frozen (Codex r1 B1)" begin
