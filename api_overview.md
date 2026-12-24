@@ -1181,9 +1181,8 @@ long_tool = MCPTool(
   capability (`{"list":{},"cancel":{},"requests":{"tools":{"call":{}}}}`) is only
   advertised to clients that negotiated `2025-11-25` — older sessions get spec
   fallback (task metadata ignored, synchronous execution)
-- Tool `isError` results and handler exceptions map to task status `failed`;
-  `tasks/result` still returns the underlying payload or JSON-RPC error verbatim
-  (plus the `io.modelcontextprotocol/related-task` `_meta` key)
+- Tool `isError` results, which is also what a handler that throws gives, map to task
+  status `failed`; `tasks/result` returns the result verbatim (plus the `io.modelcontextprotocol/related-task` `_meta` key)
 - Cancelling a terminal task → `-32602`; a cancelled task stays cancelled (late
   results are discarded); blocked `tasks/result` requests wake on cancel
 - TTL: requested per call, clamped to a 1-hour server max (default 5 minutes);
@@ -1287,7 +1286,8 @@ task_await_input(ctx, requests::AbstractVector) -> Vector{Any}
 # Park a detached task on client input; returns the client's response value(s), in
 # request order for the vector form. Throws TaskCancelledException if the task
 # reaches a terminal state while waiting (client `tasks/cancel`, or ttl expiry —
-# `task_cancelled(ctx)` is true only for the former).
+# `task_cancelled(ctx)` is true only for the former). Throws ProtocolFailure if the
+# client did not declare that it can answer: uncaught, the task fails with -32021.
 
 task_cancelled(ctx) -> Bool   # cooperative cancellation check, both eras
 ```
@@ -2755,7 +2755,7 @@ end
 # is sent only the type name, because the exception can hold the server's own values.
 # The full exception goes to the server's log (stderr).
 handler = function(params)
-    # This will be caught and converted to error response
+    # This will be caught and becomes a result marked isError, which the model reads
     @assert haskey(params, "required") "Missing required parameter"
     # Normal processing
 end

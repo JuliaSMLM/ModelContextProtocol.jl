@@ -64,7 +64,16 @@ Tool parameters are defined using the `ToolParameter` struct:
 
 A call that leaves out a required argument is answered with an error result naming it,
 and the handler does not run. The same holds for the top-level `required` list of an
-`input_schema`. Argument *types* are not checked: a handler that depends on one checks it.
+`input_schema`.
+
+An argument of another JSON type than the declared one is answered the same way, as in
+``Argument `n` must be of type integer, got string``, so the model can correct its call.
+The declared type is the `type` of the `ToolParameter`, or of the entry in the top-level
+`properties` of an `input_schema`. `10.0` is an integer, and an integer is a number. What is
+not checked: the entries of a list or an object, other JSON Schema keywords such as `enum`,
+a `type` JSON Schema does not have, and a `null` for an argument that is not required,
+which the handler gets as `nothing`. A `default` is not checked either. What is missing and
+what has another type is reported in one answer.
 
 ## Complex Input Schemas
 
@@ -294,9 +303,11 @@ safe_tool = MCPTool(
 )
 ```
 
-When a handler throws, the client is sent the text of `error("...")`, of an
+When a handler throws, the client gets a result marked `isError`, as from a handler that
+returns one, so the model reads what went wrong. So does a value that does not fit the
+tool's `return_type`. The result holds the text of `error("...")`, of an
 `ArgumentError` and of a failed `@assert`, because those are written to be read. Of any
-other exception it is sent only the type's name: a `MethodError` shows every argument of
+other exception it holds only the type's name: a `MethodError` shows every argument of
 the failed call, and a web client's error shows the request with its keys. The full
 exception goes to the server's log (standard error).
 

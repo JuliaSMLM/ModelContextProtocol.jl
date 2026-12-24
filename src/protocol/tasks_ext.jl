@@ -249,7 +249,9 @@ status returns to `working`.
 Build requests with [`elicit_request`](@ref), [`sampling_request`](@ref), or
 [`roots_request`](@ref) — the same constructors the MRTR flow uses. A server MUST
 NOT send input requests the creating request's client capabilities did not
-declare, so an undeclared capability throws (failing the task).
+declare, so an undeclared capability throws a [`ProtocolFailure`](@ref), which fails
+the task with the error -32021 unless the handler catches it. To ask only a client that
+can answer, check [`client_supports`](@ref) first.
 
 Throws [`TaskCancelledException`](@ref) when the task goes terminal while (or
 before) waiting. An unanswered request blocks until the client answers or
@@ -401,10 +403,10 @@ function task_await_input(ctx::RequestContext,
     # Freeze first, then validate THE SNAPSHOT — the checked params and the
     # surfaced params must be the same object
     frozen = InputRequest[_frozen_input_request(r) for r in requests]
-    for r in frozen
-        capability_satisfied(ctx.client_capabilities, r) || throw(ArgumentError(
-            "client did not declare the capability required for $(r.method) input requests"))
-    end
+    required = undeclared_capability_requirements(
+        InputRequired(LittleDict{String,InputRequest}(string(i) => r for (i, r) in enumerate(frozen))),
+        ctx.client_capabilities)
+    isempty(required) || throw(ProtocolFailure(missing_capability_error(required)))
     entries = PendingTaskInput[]
     lock(store.lock) do
         # Recheck: cancellation may have landed during freezing/validation
@@ -587,8 +589,8 @@ does first:
   `input_required` envelope) — this is what lets MRTR exchanges resolve BEFORE
   task creation, per the SEP-2663 composition rule
 - calls `task_detach(ctx)` → the `CreateTaskResult` was already delivered; the
-  eventual outcome is recorded into the task (a `CallToolResult` completes it,
-  a thrown error fails it with the JSON-RPC error inlined)
+  eventual outcome is recorded into the task (a `CallToolResult` completes it, with
+  `isError` when the handler threw; only a JSON-RPC error fails it)
 
 The worker guarantees exactly one outcome on every path: any throw between the
 handler's return and the response delivery — including one raised by a

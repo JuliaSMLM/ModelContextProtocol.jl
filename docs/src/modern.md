@@ -150,8 +150,9 @@ slow = MCPTool(
 ```
 
 `tasks/cancel` is an idempotent empty ack (cooperative — poll
-[`task_cancelled`](@ref)); a tool-level `isError` result **completes** the
-task (`failed` is reserved for protocol errors); extension tasks and legacy
+[`task_cancelled`](@ref)); a tool-level `isError` result, which is also what a
+handler that throws gives, **completes** the task (`failed` is reserved for
+protocol errors); extension tasks and legacy
 SEP-1686 tasks share one era-tagged store, and neither era can see the
 other's records.
 
@@ -186,6 +187,9 @@ as the JSON text it is written as at that moment), a task
 whose client does not answer within that time is failed and its waiters unwound, and
 cancellation unwinds the handler with [`TaskCancelledException`](@ref)
 (distinguish expiry from a client cancel via `task_cancelled(ctx)`).
+A question the client did not declare support for throws a [`ProtocolFailure`](@ref),
+which fails the task unless the handler catches it; check
+[`client_supports`](@ref) first to go on without asking.
 Returning `InputRequired` *before* detaching runs the normal MRTR round, so a
 tool can gather input synchronously and then escalate — the SEP-2663
 composition rule.

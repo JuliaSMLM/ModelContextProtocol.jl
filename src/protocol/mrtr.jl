@@ -473,6 +473,13 @@ function undeclared_capability_requirements(ir::InputRequired,
     req
 end
 
+# The -32021 error for the capabilities `undeclared_capability_requirements` names
+missing_capability_error(required::AbstractDict) = ErrorInfo(
+    code = ErrorCodes.MISSING_REQUIRED_CLIENT_CAPABILITY,
+    message = "Request requires undeclared client capabilities: $(join(keys(required), ", "))",
+    data = Dict{String,Any}("requiredCapabilities" => required)
+)
+
 """
     canonicalize_json(x) -> Any
 

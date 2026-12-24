@@ -662,11 +662,7 @@ function modern_input_required_response(server::Server, ir::InputRequired, id,
     if !isempty(required)
         JSONRPCError(
             id = id,
-            error = ErrorInfo(
-                code = ErrorCodes.MISSING_REQUIRED_CLIENT_CAPABILITY,
-                message = "Request requires undeclared client capabilities: $(join(keys(required), ", "))",
-                data = Dict{String,Any}("requiredCapabilities" => required)
-            )
+            error = missing_capability_error(required)
         )
     else
         envelope = input_required_envelope(server, ir, method, params_digest, principal)
@@ -735,7 +731,7 @@ function serve_modern(server::Server, request::Request, version::String, mrtr_st
         return nothing
     end
 
-    @debug "request completed" method=request.method id=request.id era="modern" duration_ms=round((time() - request_start) * 1000; digits=2) ok=isnothing(result.error)
+    @debug "request completed" method=request.method id=request.id era="modern" duration_ms=round((time() - request_start) * 1000; digits=2) ok=call_succeeded(result)
 
     if !isnothing(result.error)
         err = result.error

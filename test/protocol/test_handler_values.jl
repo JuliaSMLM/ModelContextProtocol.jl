@@ -362,10 +362,10 @@ end
         @test seen[]["list"][1] === 10 && seen[]["list"][2] === 2
         @test seen[]["o"]["n"] === 10
     end
-    call("""{"n":10.5}"""); @test seen[]["n"] === 10.5
+    call("""{"n":10.5}"""; tool = "raw"); @test seen[]["n"] === 10.5
     call("""{"x":-0.0}"""); @test seen[]["x"] === 0
-    call("""{"x":[1.5,2,3.0]}"""); @test all(v -> v isa Float64, seen[]["x"])
-    call("""{"x":[2,1.5]}"""); @test seen[]["x"][1] === 2 && seen[]["x"][2] === 1.5
+    call("""{"x":[1.5,2,3.0]}"""; tool = "raw"); @test all(v -> v isa Float64, seen[]["x"])
+    call("""{"x":[2,1.5]}"""; tool = "raw"); @test seen[]["x"][1] === 2 && seen[]["x"][2] === 1.5
     call("""{"n":1180591620717411303425}"""); @test seen[]["n"] === Float64(big(2)^70)
     # Outside the range of a Float64: refused, and the handler does not run
     for huge in ("1e400", "-1e400", "1" * "0"^400), text in ("""{"x":$huge}""", """{"x":[{"a":$huge}]}""")

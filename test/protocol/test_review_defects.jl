@@ -235,7 +235,7 @@ Base.show(::IO, ::_ReviewUnshowable) = throw(_ReviewUnshowable())
         # An ordinary call
         plain = JSON.parse(process_message(server, state,
             """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ugly","arguments":{}}}"""))
-        @test haskey(plain, :error) || plain.result.isError
+        @test plain.result.isError
         # A background task: it ends, it does not stay "working"
         created = JSON.parse(process_message(server, state,
             """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ugly","arguments":{},"task":{}}}"""))
